@@ -16,6 +16,15 @@ RUN mkdir -p /app/native_mdl_collector/build && \
     cmake .. -DMDL_SDK_ROOT=/opt/mdl-sdk && \
     make -j$(nproc)
 
+# Stage: 拼装交易员 minagg 策略。eileen_min_agg_batch2.py 128MB 超 git 单文件
+# 100MB 硬限(gitee/github), 以 64MB 分片入库(vendor/strategy/), 这里拼回单文件
+# 并校验 sha256(= 交易员 MANIFEST 的 entry_SHA256, v5.13.3-rc2)。
+FROM 172.24.99.176:5000/quant-platform/backtest-base:latest AS strategy-assembly
+COPY vendor/strategy/eileen_min_agg_batch2/ /tmp/sp/
+RUN mkdir -p /assemble \
+    && cat /tmp/sp/eileen_min_agg_batch2.py.part-* > /assemble/eileen_min_agg_batch2.py \
+    && echo "bb4ccf854ebc522e830ae813191154eeb16f0a7877dc23cb25c9bdad0d754c04  /assemble/eileen_min_agg_batch2.py" | sha256sum -c
+
 # Stage 1: Final native runtime image
 FROM 172.24.99.176:5000/quant-platform/backtest-base:latest
 
@@ -92,15 +101,6 @@ RUN pip install --no-cache-dir --no-deps \
         "filelock>=3.13" "typing-extensions>=4.10" && \
     pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ \
         "polars-ols==0.3.5"
-
-# Stage: 拼装交易员 minagg 策略。eileen_min_agg_batch2.py 128MB 超 git 单文件
-# 100MB 硬限(gitee/github), 以 64MB 分片入库(vendor/strategy/), 这里拼回单文件
-# 并校验 sha256(= 交易员 MANIFEST 的 entry_SHA256, v5.13.3-rc2)。
-FROM 172.24.99.176:5000/quant-platform/backtest-base:latest AS strategy-assembly
-COPY vendor/strategy/eileen_min_agg_batch2/ /tmp/sp/
-RUN mkdir -p /assemble \
-    && cat /tmp/sp/eileen_min_agg_batch2.py.part-* > /assemble/eileen_min_agg_batch2.py \
-    && echo "bb4ccf854ebc522e830ae813191154eeb16f0a7877dc23cb25c9bdad0d754c04  /assemble/eileen_min_agg_batch2.py" | sha256sum -c
 
 # Copy latest framework code over the base image copy.
 # (含 quant_platform/inference/eileen/ —— eileen 推理包 .so+配置随代码层进镜像)
