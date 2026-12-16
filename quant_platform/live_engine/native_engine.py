@@ -676,19 +676,37 @@ class NativeEngine:
         self._compute_lock = threading.Lock()
         self._compute_running = False
         self._open_position_running = threading.Event()
-        # open_precompute(9:1x)预计算的 csi2000 建仓 targets, 9:31 一次性消费
-        self._csi2000_open_targets: Optional[pd.DataFrame] = None
+        # 外挂指数产品注册表(INDEX_PRODUCTS, 见 product_registry): 每产品
+        # 一份 IndexProduct(基准/broker/账户/输出目录全部配置化)。
+        # 上新产品(如中证1000)只加 env, 引擎按注册表循环, 零代码改动。
+        from ..inference.product_registry import load_products_from_env
+        self._index_specs = load_products_from_env()
+        self._index_products: dict = {}   # slug → IndexProduct(懒构造缓存)
+        # open_precompute(9:1x)预计算的各产品建仓 targets, 9:3x 一次性消费
+        self._index_open_targets: Dict[str, Optional[pd.DataFrame]] = {
+            slug: None for slug in self._index_specs}
         # auction_fetch(9:26)取的集合竞价价(code6 → price), 9:30 推单前
         # 涨停过滤用; 为空 = 过滤降级, 直接推(调仓优先于过滤)
         self._auction_prices: dict = {}
-        # 9:26 预建的 csi2000 订单包(剔除/重分配/差额/资金预检全过),
+        # 9:26 预建的各产品订单包(剔除/重分配/差额/资金预检全过),
         # 9:30 一次性推送; None = 预检未跑/失败, 9:30 走现场路径
-        self._csi2000_preflight_orders: Optional[pd.DataFrame] = None
+        self._index_preflight_orders: Dict[str, Optional[pd.DataFrame]] = {
+            slug: None for slug in self._index_specs}
         self._state_offsets: Dict[Tuple[str, int], int] = {}
         self._main_readers: Dict[str, NativeShmReader] = {}
         # _cached_shm_files was removed — SHM files are created lazily by the
         # collector, so every cycle must re-scan to pick up new stocks.
         self._sync_warn_ts: Dict[Any, float] = {}  # rate-limited warning log
+
+    def _index_product(self, slug: str):
+        """按 slug 取 IndexProduct 实例(懒构造, broker 在首次使用时建)。"""
+        from ..inference.index_product import IndexProduct
+        prod = self._index_products.get(slug)
+        if prod is None:
+            spec = self._index_specs[slug]
+            prod = IndexProduct(spec)
+            self._index_products[slug] = prod
+        return prod
 
     @staticmethod
     def _parse_archive_kinds(raw: Optional[str], default: Tuple[str, ...]) -> Tuple[str, ...]:
@@ -3520,25 +3538,23 @@ class NativeEngine:
                 except Exception as exc:
                     logger.warning("[open_position] cache unlink failed %s: %s", p, exc)
 
-    def _run_csi2000_open_safe(self) -> None:
-        """csi2000_open schedule 入口: 9:30 实盘执行(昨日 targets → 银河账户),
+    def _run_index_open_safe(self, slug: str) -> None:
+        """{slug}_open schedule 入口: 9:30 实盘执行(预建包/预计算 targets → 产品账户),
         异常全吞 + 飞书告警, 不影响全指主链路。"""
         try:
-            from ..inference.csi2000_product import run_csi2000_open
             from ..utils.notify import feishu_alert
             td = self.trading_day
             if not td:
-                logger.error("[csi2000_open] trading_day empty, skip")
+                logger.error("[%s_open] trading_day empty, skip", slug)
                 return
+            prod = self._index_product(slug)
             # 9:26 预建的订单包(剔除/重分配/差额/预检全过)直接推送 —
             # 9:30 只剩一个推送动作; 预建缺失/为空走现场路径兜底
-            pre_orders = self._csi2000_preflight_orders
-            self._csi2000_preflight_orders = None
+            pre_orders = self._index_preflight_orders.get(slug)
+            self._index_preflight_orders[slug] = None
             if pre_orders is not None and not pre_orders.empty:
-                from ..inference.csi2000_product import get_broker, OUT_DIR
-                from ..utils.notify import feishu_alert
-                broker = get_broker(os.environ.get("CSI2000_BROKER", "virtual"))
-                logger.info("[csi2000_open] pushing prebuilt orders: %d rows", len(pre_orders))
+                broker = prod.broker
+                logger.info("[%s_open] pushing prebuilt orders: %d rows", slug, len(pre_orders))
                 # 与全指 9:30 同口径的最后一道涨停闸: 9:26 预建后新封板
                 # (9:26→9:30 间)的"未持有且涨停"买单在推送前剔除 — 全指的
                 # 转换核(positions_to_orders)内置同款, 预建包路径必须对齐
@@ -3552,24 +3568,27 @@ class NativeEngine:
                     if pos_df is not None and not pos_df.empty and "code" in pos_df.columns:
                         held = {str(c).split(".")[0].zfill(6)
                                 for c in pos_df["code"]}
-                    latest2 = self._snapshot_latest_prices() or self._auction_prices or {}
+                    latest2 = {
+                        **(self._auction_prices or {}),
+                        **(self._snapshot_latest_prices() or {}),
+                    }
                     limits2 = dict(self._daily_limit_prices) if self._daily_limit_prices else {}
-                    if held and latest2 and limits2:
+                    if latest2 and limits2:
                         pre_orders, dropped_buys = _drop_limit_up_buy_orders(
                             pre_orders, held, latest2, limits2)
                         if dropped_buys:
-                            logger.warning("[csi2000_open] 推送前剔除 9:26 后新封板"
+                            logger.warning("[%s_open] 推送前剔除 9:26 后新封板"
                                            "的未持有涨停买单 %d 只: %s",
-                                           len(dropped_buys), sorted(dropped_buys)[:10])
-                            feishu_alert("csi2000-推送前剔涨停",
+                                           slug, len(dropped_buys), sorted(dropped_buys)[:10])
+                            feishu_alert(f"{slug}-推送前剔涨停",
                                          f"{td}: 剔除 {len(dropped_buys)} 只 9:26 后"
                                          f"新封板的未持有买单: {sorted(dropped_buys)[:10]}")
                 except Exception as exc:
-                    logger.warning("[csi2000_open] 推送前涨停闸失败(继续推单): %s", exc)
+                    logger.warning("[%s_open] 推送前涨停闸失败(继续推单): %s", slug, exc)
                 if not broker.push_orders(pre_orders, td):
-                    raise RuntimeError("csi2000_open: prebuilt order push rejected")
+                    raise RuntimeError(f"{slug}_open: prebuilt order push rejected")
                 try:
-                    pre_orders.to_csv(OUT_DIR / f"csi2000_open_orders_{td}.csv",
+                    pre_orders.to_csv(prod.spec.out_dir / f"{slug}_open_orders_{td}.csv",
                                       index=False)
                 except Exception:
                     pass
@@ -3578,88 +3597,87 @@ class NativeEngine:
                 # 预计算(9:1x)的 targets 一次性消费; 竞价价(auction_fetch 9:26
                 # 已取)+涨跌停表传给执行链, 剔除"未持有且一字涨停"的买单;
                 # 竞价价缺失时回退 SHM 实时价, 再缺则不过滤直接推(调仓优先)
-                pre_targets = self._csi2000_open_targets
-                self._csi2000_open_targets = None
+                pre_targets = self._index_open_targets.get(slug)
+                self._index_open_targets[slug] = None
                 if pre_targets is not None:
-                    logger.info("[csi2000_open] using precomputed targets: %d rows",
-                                len(pre_targets))
+                    logger.info("[%s_open] using precomputed targets: %d rows",
+                                slug, len(pre_targets))
                 # 定价优先级: 竞价价(9:26 第三方)逐票优先, SHM 盘口价补缺,
                 # 再缺则订单链内部回退持仓实时价/收盘价 — 合并而非二选一,
                 # 竞价取价部分缺失的票也能拿到 9:30 前最后一笔实时价。
                 latest = {**self._snapshot_latest_prices(),
                           **(self._auction_prices or {})}
                 limits = dict(self._daily_limit_prices) if self._daily_limit_prices else None
-                orders = run_csi2000_open(
+                orders = prod.run_open(
                     td,
                     targets_override=pre_targets,
                     latest_prices=latest or None,
                     limit_prices=limits or None,
                 )
             n = 0 if orders is None else len(orders)
-            logger.info("[csi2000_open] done trading_day=%s orders=%d", td, n)
-            feishu_alert("csi2000-开盘执行完成", f"{td}: 推单 {n} 笔(银河账户, 皓兴VWAP)")
+            logger.info("[%s_open] done trading_day=%s orders=%d", slug, td, n)
+            feishu_alert(f"{slug}-开盘执行完成", f"{td}: 推单 {n} 笔")
         except Exception as exc:
-            logger.error("[csi2000_open] failed: %s", exc, exc_info=True)
+            logger.error("[%s_open] failed: %s", slug, exc, exc_info=True)
             try:
                 from ..utils.notify import feishu_alert
-                feishu_alert("csi2000-开盘执行失败", f"{self.trading_day}: {exc}")
+                feishu_alert(f"{slug}-开盘执行失败", f"{self.trading_day}: {exc}")
             except Exception:
                 pass
 
-    def _run_csi2000_signal_safe(self) -> None:
-        """csi2000_signal schedule 入口: 产出中证2000独立信号, 异常全吞。
+    def _run_index_signal_safe(self, slug: str) -> None:
+        """{slug}_signal schedule 入口: 产出产品独立信号, 异常全吞。
 
-        与全指信号共用引擎进程, 但基准经参数传递(benchmark_code="932000"),
-        不写进程 env — 全指主链路(000985)完全不受影响。等待当天 daily 因子
+        与全指信号共用引擎进程, 但基准经参数传递(spec.benchmark_code),
+        不写进程 env — 全指主链路完全不受影响。等待当天 daily 因子
         上传 OSS(最多 10 分钟)后运行; 任何失败只记 ERROR 日志。
         """
         try:
-            from ..inference.csi2000_product import (
-                run_csi2000_signal, daily_factors_ready)
+            from ..inference.index_product import daily_factors_ready
             td = self.trading_day
             if not td:
-                logger.error("[csi2000_signal] trading_day empty, skip")
+                logger.error("[%s_signal] trading_day empty, skip", slug)
                 return
             for _ in range(20):
                 if daily_factors_ready(td):
                     break
                 time.sleep(30)
             else:
-                logger.error("[csi2000_signal] 等待 daily 因子超时(10min), skip")
+                logger.error("[%s_signal] 等待 daily 因子超时(10min), skip", slug)
                 return
             # push=False: 15:12 是盘后信号(产出 targets), 实盘执行在次日
-            # 9:30 csi2000_open 现场推理 — 盘后推真单只会收获拒绝或被客户端
+            # 9:30 {slug}_open 现场推理 — 盘后推真单只会收获拒绝或被客户端
             # 排队到次日开盘(与 9:30 现场单双倍成交, 20261104 发现的隐患)。
-            run_csi2000_signal(td, push=False)
-            logger.info("[csi2000_signal] done trading_day=%s", td)
+            self._index_product(slug).run_signal(td, push=False)
+            logger.info("[%s_signal] done trading_day=%s", slug, td)
         except Exception as exc:
-            logger.error("[csi2000_signal] failed: %s", exc, exc_info=True)
+            logger.error("[%s_signal] failed: %s", slug, exc, exc_info=True)
 
-    def _run_csi2000_position_safe(self) -> None:
-        """csi2000_position schedule 入口: 14:50 实盘调仓(当天现算因子 → 银河账户),
+    def _run_index_position_safe(self, slug: str) -> None:
+        """{slug}_position schedule 入口: 14:5x 实盘调仓(当天现算因子 → 产品账户),
         异常全吞 + 飞书告警, 不影响全指主链路。
 
-        内部优先用引擎内存直传的 14:50 因子; 缺失则等待 {td}_145000_daily.csv(最多 10 分钟) —
-        全指 14:50 因子没出来时 2000 同步不交易(fail 一致), 超时飞书告警。
+        内部优先用引擎内存直传的 14:50 因子(全产品共享同一份全市场因子);
+        缺失则等待 {td}_145000_daily.csv(最多 10 分钟) —
+        全指 14:50 因子没出来时本产品同步不交易(fail 一致), 超时飞书告警。
         """
         try:
-            from ..inference.csi2000_product import run_csi2000_position
             td = self.trading_day
             if not td:
-                logger.error("[csi2000_position] trading_day empty, skip")
+                logger.error("[%s_position] trading_day empty, skip", slug)
                 return
-            orders = run_csi2000_position(
+            orders = self._index_product(slug).run_position(
                 td, latest_prices=self._snapshot_latest_prices(),
                 factor_df=getattr(self, "_daily_position_factors", None))
             n = 0 if orders is None else len(orders)
-            logger.info("[csi2000_position] done trading_day=%s orders=%d", td, n)
+            logger.info("[%s_position] done trading_day=%s orders=%d", slug, td, n)
             from ..utils.notify import feishu_alert
-            feishu_alert("csi2000-14:50调仓完成", f"{td}: 推单 {n} 笔(银河账户, 皓兴VWAP)")
+            feishu_alert(f"{slug}-14:50调仓完成", f"{td}: 推单 {n} 笔")
         except Exception as exc:
-            logger.error("[csi2000_position] failed: %s", exc, exc_info=True)
+            logger.error("[%s_position] failed: %s", slug, exc, exc_info=True)
             try:
                 from ..utils.notify import feishu_alert
-                feishu_alert("csi2000-14:50调仓失败", f"{self.trading_day}: {exc}")
+                feishu_alert(f"{slug}-14:50调仓失败", f"{self.trading_day}: {exc}")
             except Exception:
                 pass
 
@@ -3694,20 +3712,21 @@ class NativeEngine:
         finally:
             self._open_position_running.clear()
 
-        # ── 2000: T-1 因子现场推理 targets, 内存缓存供 9:31 消费 ──
-        try:
-            from ..inference.csi2000_product import (
-                run_csi2000_signal, resolve_recent_factor_date)
-            factor_date = resolve_recent_factor_date(td)
-            targets = run_csi2000_signal(td, factor_date=factor_date, push=False)
-            self._csi2000_open_targets = targets
-            feishu_alert("csi2000-建仓预计算完成",
-                         f"{td}: {len(targets)} 只 targets(因子={factor_date}, 9:31 直接推单)")
-        except Exception as exc:
-            self._csi2000_open_targets = None
-            logger.error("[open_precompute] csi2000 预计算失败: %s", exc, exc_info=True)
-            feishu_alert("csi2000-建仓预计算失败(9:31 回退当场计算)",
-                         f"{td}: {exc}")
+        # ── 各外挂产品: T-1 因子现场推理 targets, 内存缓存供 9:3x 消费 ──
+        from ..inference.index_product import resolve_recent_factor_date
+        for slug in self._index_specs:
+            try:
+                factor_date = resolve_recent_factor_date(td)
+                targets = self._index_product(slug).run_signal(
+                    td, factor_date=factor_date, push=False)
+                self._index_open_targets[slug] = targets
+                feishu_alert(f"{slug}-建仓预计算完成",
+                             f"{td}: {len(targets)} 只 targets(因子={factor_date}, 9:3x 直接推单)")
+            except Exception as exc:
+                self._index_open_targets[slug] = None
+                logger.error("[open_precompute] %s 预计算失败: %s", slug, exc, exc_info=True)
+                feishu_alert(f"{slug}-建仓预计算失败(9:3x 回退当场计算)",
+                             f"{td}: {exc}")
 
     # ── 10 分钟交易方案·推理测试挂钩(仅测试 Pod, env 默认关) ──────────
     @staticmethod
@@ -3798,16 +3817,16 @@ class NativeEngine:
             return
         try:
             codes: set = set()
-            # 两产品预计算 targets 的票(peek 不消费)
+            # 全部产品预计算 targets 的票(peek 不消费)
             with self._open_position_cache_lock:
                 qz = self._open_position_cache
             if qz is not None and not qz.empty:
                 col = "_code6" if "_code6" in qz.columns else "code"
                 codes |= {str(c).split(".")[0].zfill(6) for c in qz[col]}
-            c2k = self._csi2000_open_targets
-            if c2k is not None and not c2k.empty:
-                col = "_code6" if "_code6" in c2k.columns else "code"
-                codes |= {str(c).split(".")[0].zfill(6) for c in c2k[col]}
+            for slug, targets in self._index_open_targets.items():
+                if targets is not None and not targets.empty:
+                    col = "_code6" if "_code6" in targets.columns else "code"
+                    codes |= {str(c).split(".")[0].zfill(6) for c in targets[col]}
             if not codes:
                 feishu_alert("竞价取价-无预计算targets", f"{td}: 9:10 预计算缺失, "
                              "9:30 按原逻辑当场计算, 本步跳过")
@@ -3849,36 +3868,62 @@ class NativeEngine:
             except Exception as exc:
                 logger.warning("[auction_fetch] 全指预检失败(9:30 兜底重跑): %s", exc)
 
-            # ── 2000: 剔除+重分配+差额+资金预检全跑, 预建订单包 ──
-            try:
-                if self._csi2000_open_targets is not None:
-                    from ..inference.csi2000_product import get_broker, run_csi2000_open
-                    broker = get_broker(os.environ.get("CSI2000_BROKER", "virtual"))
-                    self._csi2000_open_targets = self._drop_and_renormalize_targets(
-                        self._csi2000_open_targets, broker.get_positions(td),
-                        price_source=self._auction_prices)
-                    orders = run_csi2000_open(
-                        td, broker=broker,
-                        targets_override=self._csi2000_open_targets,
-                        latest_prices=self._auction_prices or None,
-                        limit_prices=dict(self._daily_limit_prices) or None,
-                        push=False)
-                    self._csi2000_preflight_orders = orders
-                    n = 0 if orders is None else len(orders)
-                    buys = 0 if orders is None else int((orders["side"] == "buy").sum())
-                    amt = 0.0 if orders is None else float(
-                        (orders["volume"] * orders["price"]).sum()) / 1e4
-                    feishu_alert("csi2000-订单包预建完成",
-                                 f"{td}: {n} 笔(买{buys}), 总额 {amt:.0f}万 — 9:30 直接推银河")
-            except Exception as exc:
-                self._csi2000_preflight_orders = None
-                logger.error("[auction_fetch] csi2000 预建失败(9:30 走现场路径): %s",
-                             exc, exc_info=True)
-                feishu_alert("csi2000-订单包预建失败(9:30 现场算)", f"{td}: {exc}")
+            # ── 各外挂产品: 剔除+重分配+差额+资金预检全跑, 预建订单包 ──
+            for slug in self._index_specs:
+                try:
+                    if self._index_open_targets.get(slug) is not None:
+                        prod = self._index_product(slug)
+                        self._index_open_targets[slug] = self._drop_and_renormalize_targets(
+                            self._index_open_targets[slug], prod.broker.get_positions(td),
+                            price_source=self._auction_prices)
+                        orders = prod.run_open(
+                            td,
+                            targets_override=self._index_open_targets[slug],
+                            latest_prices=self._auction_prices or None,
+                            limit_prices=dict(self._daily_limit_prices) or None,
+                            push=False)
+                        self._index_preflight_orders[slug] = orders
+                        n = 0 if orders is None else len(orders)
+                        buys = 0 if orders is None else int((orders["side"] == "buy").sum())
+                        amt = 0.0 if orders is None else float(
+                            (orders["volume"] * orders["price"]).sum()) / 1e4
+                        feishu_alert(f"{slug}-订单包预建完成",
+                                     f"{td}: {n} 笔(买{buys}), 总额 {amt:.0f}万 — 9:30 直接推")
+                except Exception as exc:
+                    self._index_preflight_orders[slug] = None
+                    logger.error("[auction_fetch] %s 预建失败(9:30 走现场路径): %s",
+                                 slug, exc, exc_info=True)
+                    feishu_alert(f"{slug}-订单包预建失败(9:30 现场算)", f"{td}: {exc}")
         except Exception as exc:
             self._auction_prices = {}
             logger.error("[auction_fetch] failed: %s", exc, exc_info=True)
             feishu_alert("竞价取价失败-降级不过滤", f"{td}: {exc} (9:30 直接推单)")
+
+    def _run_minagg_clock_tick_safe(self) -> None:
+        """minagg 盘中时钟 tick 包装: 每分钟被调度一次, 只在 MINAGG_CLOCKS
+        命中的分钟执行; 任何异常只告警, 不影响其他调度。"""
+        from .minagg_clock import run_minagg_clock_tick
+        try:
+            run_minagg_clock_tick(self)
+        except Exception as exc:
+            logger.error("[minagg] clock tick failed: %s", exc, exc_info=True)
+
+    def _run_minagg_daily_safe(self) -> None:
+        """minagg 收盘全天档包装(15:02, 次日推理的 v2 前日输入)。"""
+        from .minagg_clock import run_minagg_daily
+        try:
+            run_minagg_daily(self)
+        except Exception as exc:
+            logger.error("[minagg-daily] failed: %s", exc, exc_info=True)
+
+    def _run_eileen_shadow_tick_safe(self) -> None:
+        """eileen 双产品影子推理 tick 包装(六档出仓位不推单,
+        EILEEN_SHADOW_ENABLED 未开启时零影响)。"""
+        from ..inference.eileen_shadow import run_eileen_shadow_tick
+        try:
+            run_eileen_shadow_tick(self)
+        except Exception as exc:
+            logger.error("[eileen-shadow] tick failed: %s", exc, exc_info=True)
 
     def _compute_minute_daily(self, schedule) -> None:
         """minute_daily 计算包装: 因子算完后, 在固定时间点(默认盘中每 10
@@ -3902,12 +3947,12 @@ class NativeEngine:
             logger.error("[minute-trade-test] 推理失败: %s", exc, exc_info=True)
 
     def _minute_trade_test_infer(self) -> None:
-        """读最新 daily-rolling 滚动因子, 全指/2000 分别推理并落 targets CSV。
+        """读最新 daily-rolling 滚动因子, 全指与各外挂产品分别推理并落 targets CSV。
 
-        产物: {FACTOR_OUTPUT_PATH}/minute-trade-test/{td}_{HHMMSS}_{quanzhi|csi2000}_targets.csv
+        产物: {FACTOR_OUTPUT_PATH}/minute-trade-test/{td}_{HHMMSS}_{quanzhi|{slug}}_targets.csv
         """
         import time as _time
-        from ..inference.csi2000_product import get_broker, run_csi2000_signal
+        from ..inference.index_product import VirtualBrokerAdapter
         from ..inference.tree_model_inference import inference as _inference
 
         td = self.trading_day
@@ -3936,7 +3981,8 @@ class NativeEngine:
         out_dir.mkdir(parents=True, exist_ok=True)
         # inference() 强制要求 portfolio_context(空仓也要可验证); 测试 Pod
         # 无网关, 用虚盘空持仓 ctx(市值 0, 总资产 1000万虚拟)
-        vctx = get_broker("virtual").get_positions(td)
+        vctx = VirtualBrokerAdapter(
+            next(iter(self._index_specs.values()))).get_positions(td)
         t0 = _time.time()
         tz = _inference(
             td, "150000",
@@ -3951,13 +3997,14 @@ class NativeEngine:
         tz.to_csv(out_dir / f"{td}_{tag}_quanzhi_targets.csv", index=False)
         logger.info("[minute-trade-test] 全指: %d 只 targets, %.1fs (因子=%s)",
                     len(tz), _time.time() - t0, fpath.name)
-        t1 = _time.time()
-        t2k = run_csi2000_signal(td, factor_df=fdf, push=False)
-        if t2k is None or t2k.empty:
-            raise RuntimeError("2000 推理未产出 targets")
-        t2k.to_csv(out_dir / f"{td}_{tag}_csi2000_targets.csv", index=False)
-        logger.info("[minute-trade-test] 2000: %d 只 targets, %.1fs",
-                    len(t2k), _time.time() - t1)
+        for slug in self._index_specs:
+            t1 = _time.time()
+            tp = self._index_product(slug).run_signal(td, factor_df=fdf, push=False)
+            if tp is None or tp.empty:
+                raise RuntimeError(f"{slug} 推理未产出 targets")
+            tp.to_csv(out_dir / f"{td}_{tag}_{slug}_targets.csv", index=False)
+            logger.info("[minute-trade-test] %s: %d 只 targets, %.1fs",
+                        slug, len(tp), _time.time() - t1)
 
     def _refresh_daily_basic_upload(self) -> None:
         """盘后 15:30 trigger: 重新生成并上传 T-0 和 T-1 daily_basic + composition 到 OSS。
@@ -5018,6 +5065,11 @@ class NativeEngine:
                             self._compute_running = True
                         schedule.mark_run(now, self.trading_day)
                         logger.info("[native] dispatching schedule=%s", schedule.name)
+                        # 外挂产品调度名解析: "{slug}_{signal|open|position}"
+                        # (保留字 slug 在注册表被拒, 不会劫持 daily_position 等内建名)
+                        from ..inference.product_registry import parse_schedule_slug
+                        parsed_index_schedule = parse_schedule_slug(
+                            schedule.name, self._index_specs)
                         # daily_basic_refresh 不走 factor 计算，独立线程上传 T-0 OSS
                         if schedule.name == "daily_basic_refresh":
                             t = threading.Thread(
@@ -5038,33 +5090,43 @@ class NativeEngine:
                                 target=self._run_open_precompute_safe,
                                 daemon=True,
                             )
-                        # 中证2000独立信号: 复用当天 daily 因子, 独立线程产出 targets,
-                        # 异常全部吞掉 — 新产品故障绝不影响全指主链路
-                        elif schedule.name == "csi2000_signal":
-                            t = threading.Thread(
-                                target=self._run_csi2000_signal_safe,
-                                daemon=True,
-                            )
-                        # 中证2000实盘执行: 09:30 昨日 targets 在银河账户下单,
-                        # 独立线程 + 异常全吞(含飞书告警)
-                        elif schedule.name == "csi2000_open":
-                            t = threading.Thread(
-                                target=self._run_csi2000_open_safe,
-                                daemon=True,
-                            )
-                        # 中证2000 14:50 盘中调仓: 与全指 daily_position 同频,
-                        # 用当天现算因子, 独立线程 + 异常全吞(含飞书告警)
-                        elif schedule.name == "csi2000_position":
-                            t = threading.Thread(
-                                target=self._run_csi2000_position_safe,
-                                daemon=True,
-                            )
-                        # minute_daily: 算完因子后按 10min 节拍挂双产品推理测试
+                        # minute_daily: 算完因子后按 10min 节拍挂多产品推理测试
                         # (MINUTE_TRADE_TEST 开关, 默认关 = 与直接计算完全等价)
                         elif schedule.name == "minute_daily":
                             t = threading.Thread(
                                 target=self._compute_minute_daily,
                                 args=(schedule,),
+                                daemon=True,
+                            )
+                        # minagg: eileen 分钟因子盘中时钟(只算因子, 分片子
+                        # 进程, 不推理不下单; tick 内自行做时钟命中/去重)
+                        elif schedule.name == "minagg":
+                            t = threading.Thread(
+                                target=self._run_minagg_clock_tick_safe,
+                                daemon=True,
+                            )
+                        # minagg_daily: 收盘全天档(次日推理的 v2 前日输入)
+                        elif schedule.name == "minagg_daily":
+                            t = threading.Thread(
+                                target=self._run_minagg_daily_safe,
+                                daemon=True,
+                            )
+                        # eileen_shadow: 双产品影子推理(只出仓位不推单)
+                        elif schedule.name == "eileen_shadow":
+                            t = threading.Thread(
+                                target=self._run_eileen_shadow_tick_safe,
+                                daemon=True,
+                            )
+                        elif parsed_index_schedule:
+                            _idx_slug, _idx_action = parsed_index_schedule
+                            handler = {
+                                "signal": self._run_index_signal_safe,
+                                "open": self._run_index_open_safe,
+                                "position": self._run_index_position_safe,
+                            }[_idx_action]
+                            t = threading.Thread(
+                                target=handler,
+                                args=(_idx_slug,),
                                 daemon=True,
                             )
                         else:

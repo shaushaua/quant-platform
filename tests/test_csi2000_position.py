@@ -120,9 +120,9 @@ def _positions(rows: dict) -> pd.DataFrame:
 
 @mock.patch("quant_platform.utils.notify.feishu_alert")
 @mock.patch("quant_platform.inference.tree_model_inference.inference")
-@mock.patch("quant_platform.inference.csi2000_product.load_daily_factors")
-@mock.patch("quant_platform.inference.csi2000_product.load_composition_csi2000")
-@mock.patch("quant_platform.inference.csi2000_product._load_close_prices")
+@mock.patch("quant_platform.inference.index_product.load_daily_factors")
+@mock.patch("quant_platform.inference.index_product.IndexProduct.load_composition")
+@mock.patch("quant_platform.inference.index_product._load_close_prices")
 class TestCsi2000Position(unittest.TestCase):
 
     def setUp(self):
@@ -180,7 +180,9 @@ class TestCsi2000Position(unittest.TestCase):
         # 资金充足 → 无截断告警
         m_feishu.assert_not_called()
 
-    def test_position_truncates_buys_when_budget_short(self, m_px, m_comp, m_load, m_inf, m_feishu):
+    def test_position_budget_short_pushes_all(self, m_px, m_comp, m_load, m_inf, m_feishu):
+        """买额超静态预算 → 不截断全推(52a256a: 交给算法端窗口内均衡),
+        飞书告警一次。截断行为已于 2026-11-06 按需求移除。"""
         m_px.return_value = {"000001": 10.0, "000002": 20.0}
         m_comp.return_value = pd.DataFrame({"ID_QI": ["000001", "000002"]})
         m_inf.return_value = pd.DataFrame({
@@ -198,10 +200,9 @@ class TestCsi2000Position(unittest.TestCase):
         self.assertEqual(len(broker.pushed), 1)
         orders = broker.pushed[0]
         buys = orders[orders["side"] == "buy"]
-        # 只保留金额大的那一笔(按笔数截断, 与 9:30 open 同一规则)
-        self.assertEqual(len(buys), 1)
-        self.assertEqual(buys.iloc[0]["code"], "000001")
-        m_feishu.assert_called_once()   # 截断告警
+        # 两笔买单全推, 一笔不截
+        self.assertEqual(len(buys), 2)
+        m_feishu.assert_called_once()   # 预检超额告警(不截断)
 
     def test_position_aborts_when_factor_missing(self, m_px, m_comp, m_load, m_inf, m_feishu):
         missing = self.tmp / f"{self.td}_145000.csv"
@@ -287,6 +288,122 @@ class TestCsi2000Position(unittest.TestCase):
         self.assertEqual(s.trigger_times, [(14, 50)])
         self.assertEqual(s.trigger_deadline, (15, 0))
         self.assertFalse(s.run_inference)
+
+
+@mock.patch("quant_platform.utils.notify.feishu_alert")
+@mock.patch("quant_platform.inference.tree_model_inference.inference")
+@mock.patch("quant_platform.inference.index_product.load_daily_factors")
+@mock.patch("quant_platform.inference.index_product.IndexProduct.load_composition")
+@mock.patch("quant_platform.inference.index_product._load_close_prices")
+class TestMultiProduct(unittest.TestCase):
+    """泛化框架: csi1000(新基准/新目录)注册即用 + 双产品状态隔离。"""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = Path(tempfile.mkdtemp())
+        self.td = datetime.now().strftime("%Y%m%d")
+        self._env = mock.patch.dict(os.environ, {
+            "OSS_ACCESS_KEY_ID": "test", "OSS_ACCESS_KEY_SECRET": "test",
+            "OSS_ENDPOINT": "oss-test",
+        })
+        self._env.start()
+        self.addCleanup(self._env.stop)
+
+    def _spec(self, slug: str, benchmark: str):
+        from quant_platform.inference.product_registry import ProductSpec
+        return ProductSpec(slug=slug, benchmark_code=benchmark,
+                           index_suffix="XSHG", broker="virtual",
+                           out_dir=self.tmp / slug,
+                           virtual_capital=10_000_000.0)
+
+    def test_csi1000_position_chain(self, m_px, m_comp, m_load, m_inf, m_feishu):
+        """csi1000(000852) 走同一条 position 链: 基准参数/文件前缀/飞书前缀正确。"""
+        m_px.return_value = {"000001": 10.0, "000002": 20.0}
+        m_comp.return_value = pd.DataFrame({"ID_QI": ["000001", "000002"]})
+        m_inf.return_value = pd.DataFrame({
+            "code": ["000001.XSHE", "000002.XSHE"], "position": [0.60, 0.40]})
+
+        from quant_platform.inference.index_product import IndexProduct
+        prod = IndexProduct(self._spec("csi1000", "000852"))
+        fpath = _factor_file(self.tmp, self.td)
+        orders = prod.run_position(self.td, factor_file=str(fpath), wait_seconds=5)
+
+        self.assertTrue(len(orders) > 0)
+        _, kwargs = m_inf.call_args
+        self.assertEqual(kwargs["benchmark_code"], "000852")          # 新基准生效
+        # 虚盘落盘文件用 csi1000 前缀(不与 csi2000 串)
+        self.assertTrue((self.tmp / "csi1000" / f"csi1000_position_orders_{self.td}.csv").is_file())
+        self.assertTrue((self.tmp / "csi1000" / f"csi1000_targets_{self.td}.csv").is_file())
+        self.assertTrue((self.tmp / "csi1000" / f"csi1000_positions_{self.td}.csv").is_file())
+
+    def test_dual_virtual_products_isolated(self, m_px, m_comp, m_load, m_inf, m_feishu):
+        """两个 virtual 产品各自 OUT_DIR: 持仓文件互不串读(次日 get_positions 各读各的)。"""
+        from quant_platform.inference.index_product import IndexProduct
+        m_px.return_value = {"000001": 10.0}
+        m_comp.side_effect = [
+            pd.DataFrame({"ID_QI": ["000001"]}),
+            pd.DataFrame({"ID_QI": ["000001"]}),
+        ]
+        m_inf.return_value = pd.DataFrame({"code": ["000001.XSHE"], "position": [1.0]})
+
+        # csi2000 目录预置一份"昨日"持仓; csi1000 目录没有 —
+        # 次日 _latest_holdings 各读各的前缀: 2000 读到, 1000 空仓起步
+        d2 = self.tmp / "csi2000"; d2.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame({"code": ["000001"], "weight": [1.0],
+                      "last_price": [10.0], "qty": [900_000]}
+                     ).to_csv(d2 / "csi2000_positions_20260101.csv", index=False)
+
+        fpath = _factor_file(self.tmp, self.td)
+        p2k = IndexProduct(self._spec("csi2000", "932000"))
+        p1k = IndexProduct(self._spec("csi1000", "000852"))
+        p2k.run_position(self.td, factor_file=str(fpath), wait_seconds=5)
+        p1k.run_position(self.td, factor_file=str(fpath), wait_seconds=5)
+
+        # 当日各自写了持仓文件(文件名前缀区分)
+        self.assertTrue((d2 / f"csi2000_positions_{self.td}.csv").is_file())
+        self.assertTrue((self.tmp / "csi1000" / f"csi1000_positions_{self.td}.csv").is_file())
+        # 隔离: 1000 的 holdings 只看 csi1000_positions_*(不含 2000 的昨日文件)
+        h1 = p1k.broker._latest_holdings(self.td)
+        self.assertTrue(h1.empty)
+
+    def test_registry_env_and_prefix_conflict(self, *mocks):
+        """INDEX_PRODUCTS 注册 + 编号前缀跨产品冲突拒绝。"""
+        from quant_platform.inference.product_registry import (
+            load_products_from_env, parse_schedule_slug)
+        with mock.patch.dict(os.environ, {
+            "INDEX_PRODUCTS": "csi2000,csi1000",
+            "CSI1000_BENCHMARK": "000852",
+            "CSI2000_BROKER": "virtual",
+            "ORDER_GATEWAY_URL": "http://gw",
+        }):
+            products = load_products_from_env()
+        self.assertEqual(set(products), {"csi2000", "csi1000"})
+        self.assertEqual(products["csi1000"].benchmark_code, "000852")
+        self.assertEqual(products["csi2000"].benchmark_code, "932000")
+        self.assertEqual(products["csi2000"].order_prefix, "csi2k")   # 历史前缀不变
+        self.assertEqual(products["csi1000"].order_prefix, "csi10")
+        self.assertEqual(products["csi1000"].index_suffix, "XSHG")
+        self.assertEqual(products["csi2000"].index_suffix, "ZICN")
+        # 调度名解析
+        with mock.patch.dict(os.environ, {"INDEX_PRODUCTS": "csi2000,csi1000",
+                                          "CSI1000_BENCHMARK": "000852"}):
+            self.assertEqual(parse_schedule_slug("csi1000_position", products), ("csi1000", "position"))
+            self.assertEqual(parse_schedule_slug("csi2000_open", products), ("csi2000", "open"))
+            self.assertIsNone(parse_schedule_slug("daily_position", products))  # 内建名不被劫持
+        # 前缀冲突: 两个产品配同一个前缀 → 拒绝
+        with mock.patch.dict(os.environ, {
+            "INDEX_PRODUCTS": "csi2000,csi1000",
+            "CSI1000_BENCHMARK": "000852",
+            "CSI1000_ORDER_ID_PREFIX": "csi2k",
+        }):
+            with self.assertRaises(RuntimeError):
+                load_products_from_env()
+
+    def test_reserved_slug_rejected(self, *mocks):
+        from quant_platform.inference.product_registry import load_products_from_env
+        with mock.patch.dict(os.environ, {"INDEX_PRODUCTS": "daily"}):
+            with self.assertRaises(RuntimeError):
+                load_products_from_env()
 
 
 if __name__ == "__main__":

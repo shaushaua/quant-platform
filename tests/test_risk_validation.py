@@ -293,14 +293,14 @@ class YinhePositionPriceBackfillTest(unittest.TestCase):
     """银河 dbf 无价格列: adapter 必须用收盘价回填 last_price, 否则 .so 崩。"""
 
     def test_backfills_missing_last_price(self):
-        from quant_platform.inference import csi2000_product as cp
+        from quant_platform.inference import index_product as ip
         import pandas as pd
         positions = pd.DataFrame({
             "code": ["002446", "601398"], "qty": [4400, 100],
             "available_qty": [0, 0]})
         closes = pd.Series({"002446": 7.71, "601398": 8.35})
-        with patch.object(cp, "_load_close_prices", return_value=closes):
-            out = cp._ensure_position_prices(positions, "20261106")
+        with patch.object(ip, "_load_close_prices", return_value=closes):
+            out = ip._ensure_position_prices(positions, "20261106")
         self.assertEqual(list(out["last_price"]), [7.71, 8.35])
 
     def test_keeps_gateway_prices_when_present(self):
@@ -328,7 +328,7 @@ class OrderPricePriorityTest(unittest.TestCase):
     """订单定价三级优先级: SHM/竞价实时价 > 持仓实时价 > 收盘价。"""
 
     def test_priority_chain(self):
-        from quant_platform.inference import csi2000_product as cp
+        from quant_platform.inference import index_product as ip
         import pandas as pd
         pos = pd.DataFrame({
             "code": ["002446", "601398", "300999"],
@@ -336,13 +336,13 @@ class OrderPricePriorityTest(unittest.TestCase):
             "last_price": [6.91, 8.35, 0.0],  # 300999 网关无行情
         })
         closes = pd.Series({"002446": 7.71, "601398": 8.35, "300999": 10.0, "600000": 9.0})
-        with patch.object(cp, "_load_close_prices", return_value=closes):
+        with patch.object(ip, "_load_close_prices", return_value=closes):
             # 无 SHM/竞价: 持仓实时价覆盖收盘价, 无价票回落收盘价
-            px = cp._resolve_order_prices(pos, "20261106")
+            px = ip._resolve_order_prices(pos, "20261106")
             self.assertEqual(px["002446"], 6.91)   # 持仓实时 6.91 > 收盘 7.71
             self.assertEqual(px["300999"], 10.0)   # 持仓无价 → 收盘
             # SHM/竞价价最高优先级: 压过持仓实时价, 并覆盖非持仓票
-            px2 = cp._resolve_order_prices(
+            px2 = ip._resolve_order_prices(
                 pos, "20261106", latest_prices={"002446": 6.95, "600000": 9.1})
             self.assertEqual(px2["002446"], 6.95)  # 实时快照 > 持仓实时
             self.assertEqual(px2["600000"], 9.1)   # 非持仓票拿快照价
@@ -354,7 +354,8 @@ class UnifiedOrderConversionTest(unittest.TestCase):
     """2000 与全指同一转换核(interface.positions_to_orders): 差额+清仓+三级定价。"""
 
     def test_delta_buy_and_liquidation_sell(self):
-        from quant_platform.inference import csi2000_product as cp
+        from quant_platform.inference import index_product as ip
+        from quant_platform.inference.product_registry import ProductSpec
         from quant_platform.inference.interface import PortfolioContext
         import pandas as pd
         pos = pd.DataFrame({
@@ -369,8 +370,11 @@ class UnifiedOrderConversionTest(unittest.TestCase):
                                positions=pos, account=acct, meta={})
         targets = pd.DataFrame({"code": ["002446", "600000"], "position": [0.4, 0.4]})
         closes = pd.Series({"002446": 7.71, "601398": 8.35, "600000": 9.0})
-        with patch.object(cp, "_load_close_prices", return_value=closes):
-            orders = cp._targets_to_orders(targets, ctx, "20261106")
+        with patch.object(ip, "_load_close_prices", return_value=closes):
+            prod = ip.IndexProduct(ProductSpec(
+                slug="csi2000", benchmark_code="932000", index_suffix="ZICN",
+                broker="virtual", out_dir=Path("/tmp/t-csi2000")))
+            orders = prod._targets_to_orders(targets, ctx, "20261106")
 
         probe = orders[(orders["side"] == "sell")
                        & (orders["code"].astype(str).str.zfill(6) == "601398")]
