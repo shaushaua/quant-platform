@@ -1,0 +1,51 @@
+{
+  "benchmark": "000985",
+  "min_constituent_weight": 0.6,
+  "fractions": {
+    "093000": 0.15,
+    "094500": 0.075,
+    "103000": 0.025,
+    "113000": 0.025,
+    "133000": 0.025,
+    "145000": 0.7
+  },
+  "ledger_path": "~/.local/state/eileen/c_v1.sqlite3",
+  "opening_funding_threshold": 0.8,
+  "daily_turnover": 0.35,
+  "retry": {
+    "daily_ceiling": 0.3,
+    "style_ceiling": 0.3,
+    "industry_ceiling": 0.05,
+    "increments": [
+      [
+        0.015,
+        0.008
+      ],
+      [
+        0.045,
+        0.015
+      ]
+    ]
+  },
+  "max_weight": 0.01,
+  "participation": 0.05,
+  "fee": 0.0005,
+  "concentration": 0.05,
+  "style": {
+    "BETA": 0.1,
+    "MOMENTUM": 0.1,
+    "SIZE": 0.1,
+    "EARNYILD": 0.1,
+    "RESVOL": 0.1,
+    "GROWTH": 0.1,
+    "BTOP": 0.1,
+    "LEVERAGE": 0.1,
+    "LIQUIDTY": 0.1,
+    "SIZENL": 0.1
+  },
+  "industry": 0.03,
+  "vol20": 0.1,
+  "cash_low": 0.003,
+  "cash_high": 0.005,
+  "turnover_budget": 0.3
+}
