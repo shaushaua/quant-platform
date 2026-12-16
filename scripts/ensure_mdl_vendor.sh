@@ -59,3 +59,19 @@ download_artifact \
 test -f vendor/mdl-sdk/libs/linux/libmdl_api.so
 test -f vendor/mdl-sdk/libs/linux/libjson.a
 test -f vendor/mdl-client/mdl_forward_2.13.232_linux.tar.gz
+
+# ── 交易员 minagg 策略(v5.13.3-rc2, 128MB 不入库, OSS vendor/ 前缀) ──
+# 构建 sha 由 Dockerfile strategy-assembly 阶段 sha256sum -c 钉死。
+STRATEGY_OSS_DIR="${STRATEGY_OSS_DIR:-oss://quant-mdl-data/vendor/strategy/eileen_min_agg_batch2}"
+STRATEGY_HTTP_DIR="${STRATEGY_HTTP_DIR:-https://quant-mdl-data.oss-cn-hangzhou.aliyuncs.com/vendor/strategy/eileen_min_agg_batch2}"
+
+mkdir -p vendor/strategy/eileen_min_agg_batch2
+for f in eileen_min_agg_batch2.py FEATURES.txt result_schema.arrow verify_loaded_version.py MANIFEST.json; do
+  download_artifact \
+    "vendor/strategy/eileen_min_agg_batch2/${f}" \
+    "${STRATEGY_HTTP_DIR}/${f}" \
+    "${STRATEGY_OSS_DIR}/${f}" \
+    "STRATEGY_${f}"
+done
+
+test -f vendor/strategy/eileen_min_agg_batch2/eileen_min_agg_batch2.py

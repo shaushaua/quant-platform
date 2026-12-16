@@ -16,14 +16,13 @@ RUN mkdir -p /app/native_mdl_collector/build && \
     cmake .. -DMDL_SDK_ROOT=/opt/mdl-sdk && \
     make -j$(nproc)
 
-# Stage: 拼装交易员 minagg 策略。eileen_min_agg_batch2.py 128MB 超 git 单文件
-# 100MB 硬限(gitee/github), 以 64MB 分片入库(vendor/strategy/), 这里拼回单文件
-# 并校验 sha256(= 交易员 MANIFEST 的 entry_SHA256, v5.13.3-rc2)。
+# Stage: 校验交易员 minagg 策略。128MB 大文件不进 git —— 由 make 前置的
+# scripts/ensure_mdl_vendor.sh 从 OSS vendor/ 前缀拉到 vendor/strategy/
+# (gitignore, 工作树缓存), 这里只做 sha256 钉版(= MANIFEST entry_SHA256,
+# v5.13.3-rc2)。策略换版 = OSS 覆盖上传 + 改本行哈希。
 FROM 172.24.99.176:5000/quant-platform/backtest-base:latest AS strategy-assembly
-COPY vendor/strategy/eileen_min_agg_batch2/ /tmp/sp/
-RUN mkdir -p /assemble \
-    && cat /tmp/sp/eileen_min_agg_batch2.py.part-* > /assemble/eileen_min_agg_batch2.py \
-    && echo "bb4ccf854ebc522e830ae813191154eeb16f0a7877dc23cb25c9bdad0d754c04  /assemble/eileen_min_agg_batch2.py" | sha256sum -c
+COPY vendor/strategy/eileen_min_agg_batch2/ /assemble/
+RUN echo "bb4ccf854ebc522e830ae813191154eeb16f0a7877dc23cb25c9bdad0d754c04  /assemble/eileen_min_agg_batch2.py" | sha256sum -c
 
 # Stage 1: Final native runtime image
 FROM 172.24.99.176:5000/quant-platform/backtest-base:latest
@@ -107,11 +106,7 @@ RUN pip install --no-cache-dir --no-deps \
 COPY quant_platform/ ./quant_platform/
 
 # minagg 策略(v5.13.3-rc2, MINAGG_STRATEGY_PATH 默认路径 /app/strategy/) + 配套文件
-COPY --from=strategy-assembly /assemble/eileen_min_agg_batch2.py /app/strategy/
-COPY vendor/strategy/eileen_min_agg_batch2/FEATURES.txt \
-     vendor/strategy/eileen_min_agg_batch2/result_schema.arrow \
-     vendor/strategy/eileen_min_agg_batch2/verify_loaded_version.py \
-     vendor/strategy/eileen_min_agg_batch2/MANIFEST.json /app/strategy/
+COPY --from=strategy-assembly /assemble/ /app/strategy/
 
 ENV LD_LIBRARY_PATH=/opt/native-mdl-collector/lib:/opt/mdl-client
 ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2

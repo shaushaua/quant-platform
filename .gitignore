@@ -53,3 +53,4 @@ native_mdl_collector/build/
 *_targets.consumed.csv
 OrderAlgo_*.csv
 *.so.temp
+vendor/strategy/
