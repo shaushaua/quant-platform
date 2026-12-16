@@ -210,6 +210,62 @@ def build_schedules_from_env(factor_info: Optional[Dict] = None) -> List[Computa
             use_daily_factor_module=True,
         ))
 
+    if "minagg" in enabled:
+        # min-agg 盘中分钟因子(eileen 增强 f_ 因子, 策略 v5.12.2-live-rc1):
+        # 与老分钟策略同节奏, 每分钟一档(093100-113000 + 130100-150100,
+        # 缺省全网格, MINAGG_CLOCKS 可收窄), 分钟末+481ms 截点。引擎进程内
+        # 顺序分批, 每批经 _compute_lock 与分钟 F_ 计算互斥(=分钟因子算完
+        # 再算这批), 只算 f_ 因子不推理不下单; 上一档没算完下一档跳过。
+        # ⚠ rc1 策略 ~1.1-3s/股, 池大小决定能否跟上每分钟, 见 minagg_clock.py
+        # 头部容量说明。编排见 live_engine/minagg_clock.py。
+        schedules.append(ComputationSchedule(
+            name="minagg",
+            schedule_type="interval",
+            interval_seconds=interval,
+            active_sessions=[((9, 31), (11, 30)), ((13, 1), (15, 1))],
+            run_inference=False,
+            is_daily_result=False,
+        ))
+
+    if "minagg_daily" in enabled:
+        # min-agg 收盘全天档: 15:25 历史模式 [''] 算当天 241 行/只 →
+        # minagg-feature/daily.parquet —— 次日 eileen 推理的 v2 前日输入
+        # (接管交易员离线批的角色, 当天自产)。默认放在老 daily(15:10)之后:
+        # 全市场全天档要整轮持有 _compute_lock 若干分钟, 15:02 起跑会撞上
+        # 15:10 老 daily; 15:25 起跑最坏也只是排队等老 daily 放锁, 之后
+        # 无任何订单敏感窗口。产物次日 09:26 才被消费, 晚十几分钟无影响。
+        t = _parse_trigger_time(
+            os.environ.get("MINAGG_DAILY_TRIGGER_TIME", "15:25"),
+            (15, 25), "MINAGG_DAILY_TRIGGER_TIME")
+        schedules.append(ComputationSchedule(
+            name="minagg_daily",
+            schedule_type="time_trigger",
+            trigger_times=[t],
+            run_inference=False,
+            is_daily_result=False,
+        ))
+
+    if "eileen_shadow" in enabled:
+        # eileen 双产品影子运行(只出仓位不推单): 六档 093000-145000, 档位后
+        # EILEEN_SHADOW_DELAY_SEC 触发; EILEEN_SHADOW_ENABLED 未开启时 tick
+        # 直接返回(零影响)。会话 08:55 起 —— pod ~08:50 由节点拉起, 留 5 分钟
+        # 给引擎自举; 08:55-09:05 窗口预热加载输入(_prewarm_init 有 09:05
+        # 截止保护), 不与老链路 09:10 open_precompute / 09:26 竞价取价 /
+        # 09:30 推单抢资源; 错过窗口顺延到首档就地初始化。首档=开盘档 093000,
+        # 专用 -240s 延迟 → 09:26 提前触发(竞价价已可用, 早于 09:30 老推单,
+        # 完全不碰订单窗口; 竞价快照未落时用 T-1 收盘兜底计价)。
+        # 上午会话到 11:45: 113000 档(+180s→11:33 触发)之后留重试余量;
+        # 下午会话到 15:05: 145000 档(+180s→14:53 触发)同理。
+        # 编排见 inference/eileen_shadow.py。
+        schedules.append(ComputationSchedule(
+            name="eileen_shadow",
+            schedule_type="interval",
+            interval_seconds=interval,
+            active_sessions=[((8, 55), (11, 45)), ((13, 0), (15, 5))],
+            run_inference=False,
+            is_daily_result=False,
+        ))
+
     if "daily" in enabled:
         t = _parse_trigger_time(
             os.environ.get("DAILY_FACTOR_TRIGGER_TIME", "15:10"),
@@ -307,59 +363,56 @@ def build_schedules_from_env(factor_info: Optional[Dict] = None) -> List[Computa
             is_daily_result=False,
         ))
 
-    if "csi2000_signal" in enabled:
-        # 中证2000独立信号: 15:12 触发(引擎 daily 因子 15:10 产出之后),
-        # 产出当天 targets/orders/positions 到 /data/factors/csi2000/。
-        # 与全指信号共用因子与模型, 池/基准/资金独立, 虚拟盘不下单。
-        t = _parse_trigger_time(
-            os.environ.get("CSI2000_SIGNAL_TRIGGER_TIME", "15:12"),
-            (15, 12), "CSI2000_SIGNAL_TRIGGER_TIME")
-        schedules.append(ComputationSchedule(
-            name="csi2000_signal",
-            schedule_type="time_trigger",
-            trigger_times=[t],
-            run_inference=False,
-            is_daily_result=False,
-        ))
+    # ── 外挂指数产品调度(注册表驱动, 2026-11 自 csi2000 硬编码泛化) ──
+    # 调度名 = f"{slug}_{action}" — csi2000 三条调度名与泛化前逐字相同,
+    # COMPUTE_SCHEDULES 无需任何改动。新产品(如 csi1000)在 INDEX_PRODUCTS
+    # 注册后自动获得同名三条调度, 触发时间用 {SLUG}_*_TRIGGER_TIME 覆盖。
+    from ..inference.product_registry import load_products_from_env
+    for _slug, _spec in load_products_from_env().items():
+        _S = _slug.upper()
+        if f"{_slug}_signal" in enabled:
+            # 产品独立信号: 15:12 触发(引擎 daily 因子 15:10 产出之后),
+            # 产出当天 targets/orders/positions 到产品 OUT_DIR。
+            # 与全指信号共用因子与模型, 池/基准/资金独立, 虚拟盘不下单。
+            t = _parse_trigger_time(_spec.signal_time, (15, 12), f"{_S}_SIGNAL_TRIGGER_TIME")
+            schedules.append(ComputationSchedule(
+                name=f"{_slug}_signal",
+                schedule_type="time_trigger",
+                trigger_times=[t],
+                run_inference=False,
+                is_daily_result=False,
+            ))
 
-    if "csi2000_open" in enabled:
-        # 中证2000实盘执行: 09:30 与全指同时推单 — targets 已由
-        # open_precompute(09:10)提前算好, 涨停已由 auction_fetch(09:26)
-        # 提前过滤, 09:30 只剩差额+推送(秒级), 不再需要错峰。
-        # (真实持仓/资金 sizing → 皓兴 VWAP 205)。
-        t = _parse_trigger_time(
-            os.environ.get("CSI2000_OPEN_TRIGGER_TIME", "09:30"),
-            (9, 30), "CSI2000_OPEN_TRIGGER_TIME")
-        deadline = _parse_trigger_time(
-            os.environ.get("CSI2000_OPEN_DEADLINE", "09:45"),
-            (9, 45), "CSI2000_OPEN_DEADLINE")
-        schedules.append(ComputationSchedule(
-            name="csi2000_open",
-            schedule_type="time_trigger",
-            trigger_times=[t],
-            trigger_deadline=deadline,
-            run_inference=False,
-            is_daily_result=False,
-        ))
+        if f"{_slug}_open" in enabled:
+            # 产品实盘执行: 09:30 与全指同时推单 — targets 已由
+            # open_precompute(09:10)提前算好, 涨停已由 auction_fetch(09:26)
+            # 提前过滤, 09:30 只剩差额+推送(秒级), 不再需要错峰。
+            t = _parse_trigger_time(_spec.open_time, (9, 30), f"{_S}_OPEN_TRIGGER_TIME")
+            deadline = _parse_trigger_time(_spec.open_deadline, (9, 45), f"{_S}_OPEN_DEADLINE")
+            schedules.append(ComputationSchedule(
+                name=f"{_slug}_open",
+                schedule_type="time_trigger",
+                trigger_times=[t],
+                trigger_deadline=deadline,
+                run_inference=False,
+                is_daily_result=False,
+            ))
 
-    if "csi2000_position" in enabled:
-        # 中证2000 14:51 盘中调仓: 与全指 daily_position(14:50)错峰 1 分钟。
-        # 因子 = 引擎当天现算的 {td}_145000.csv(handler 内轮询等待
-        # daily_position 产出, 不依赖 15:10 才上传的 OSS daily 因子);
-        # 执行 = 与 09:31 csi2000_open 同一实盘链(银河账户, 皓兴 VWAP)。
-        t = _parse_trigger_time(
-            os.environ.get("CSI2000_POSITION_TRIGGER_TIME", "14:51"),
-            (14, 51), "CSI2000_POSITION_TRIGGER_TIME")
-        deadline = _parse_trigger_time(
-            os.environ.get("CSI2000_POSITION_DEADLINE", "15:00"),
-            (15, 0), "CSI2000_POSITION_DEADLINE")
-        schedules.append(ComputationSchedule(
-            name="csi2000_position",
-            schedule_type="time_trigger",
-            trigger_times=[t],
-            trigger_deadline=deadline,
-            run_inference=False,
-            is_daily_result=False,
-        ))
+        if f"{_slug}_position" in enabled:
+            # 产品 14:5x 盘中调仓: 默认与全指 daily_position(14:50)错峰 1 分钟
+            # (多产品时各自 {SLUG}_POSITION_TRIGGER_TIME 错开, 如 14:51/14:52)。
+            # 因子 = 引擎当天现算的 14:50 因子(handler 内内存直传/轮询等待
+            # daily_position 产出, 不依赖 15:10 才上传的 OSS daily 因子);
+            # 执行 = 与 {slug}_open 同一实盘链。
+            t = _parse_trigger_time(_spec.position_time, (14, 51), f"{_S}_POSITION_TRIGGER_TIME")
+            deadline = _parse_trigger_time(_spec.position_deadline, (15, 0), f"{_S}_POSITION_DEADLINE")
+            schedules.append(ComputationSchedule(
+                name=f"{_slug}_position",
+                schedule_type="time_trigger",
+                trigger_times=[t],
+                trigger_deadline=deadline,
+                run_inference=False,
+                is_daily_result=False,
+            ))
 
     return schedules
