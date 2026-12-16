@@ -71,19 +71,20 @@ RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ \
         "xgboost>=1.7,<3"
 
 # eileen 推理包(2026-12-16 eileen_dev_linux_cp311 的 .so)依赖: torch + polars-ols。
-# torch 必须 CPU 版: +cpu 后缀的 wheel 只在 pytorch 官方源, 阿里云 pypi 镜像
-# 只有捆绑 CUDA 的完整版(~900MB + nvidia 硬依赖, CPU 推理完全不用)。
-# 双源安装: torch 本体走 pytorch 官方源, 其纯 python 依赖(sympy/networkx/
-# jinja2/fsspec/filelock 等)由 --extra-index-url 的阿里云镜像解析。
+# torch 必须 CPU 版: +cpu 后缀的 wheel 不在 pypi/阿里云镜像(pypi 的 torch 完整版
+# ~900MB 捆绑 CUDA + nvidia 硬依赖, CPU 推理完全不用)。pytorch 官方源
+# download.pytorch.org 在阿里云内网大文件断流(2026-12-17 构建卡死 191.8MB 实例),
+# 改用上海交大镜像(国内 CDN, 已验证该 wheel 存在); torch 的纯 python 依赖
+# (sympy/networkx/jinja2/fsspec/filelock 等)由 --index-url 阿里云镜像解析。
 # 版本对齐包内 check_runtime.py 测试基线(torch 2.13.0+cpu / polars-ols 0.3.5);
 # 其余共享依赖(numpy 2.4.6/pandas 2.3.3/polars 1.41.0/scipy 1.17.1 等)
 # 基础镜像已带, 不要升级 —— 包 README 明令禁止批量升级共享依赖。
-# 若打包机连不通 download.pytorch.org: 把 +cpu wheel 放 vendor/wheels/ 改
+# 若交大镜像也不可达: 把 +cpu wheel 放 vendor/wheels/ 改
 # pip install --no-deps vendor/wheels/torch-*.whl, 其余依赖走阿里云。
 RUN pip install --no-cache-dir \
         torch==2.13.0+cpu \
-        --index-url https://download.pytorch.org/whl/cpu \
-        --extra-index-url https://mirrors.aliyun.com/pypi/simple/ && \
+        --find-links https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/ \
+        --index-url https://mirrors.aliyun.com/pypi/simple/ && \
     pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ \
         "polars-ols==0.3.5"
 
