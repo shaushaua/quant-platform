@@ -22,7 +22,7 @@ RUN mkdir -p /app/native_mdl_collector/build && \
 # v5.13.3-rc2)。策略换版 = OSS 覆盖上传 + 改本行哈希。
 FROM 172.24.99.176:5000/quant-platform/backtest-base:latest AS strategy-assembly
 COPY vendor/strategy/eileen_min_agg_batch2/ /assemble/
-RUN echo "bb4ccf854ebc522e830ae813191154eeb16f0a7877dc23cb25c9bdad0d754c04  /assemble/eileen_min_agg_batch2.py" | sha256sum -c
+RUN echo "bb4ccf854ebc522e830ae813191154eeb16f0a7877dc23cb25c9bd3a0d754c04  /assemble/eileen_min_agg_batch2.py" | sha256sum -c
 
 # Stage 1: Final native runtime image
 FROM 172.24.99.176:5000/quant-platform/backtest-base:latest
