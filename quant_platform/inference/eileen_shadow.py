@@ -494,6 +494,37 @@ def _universe_df(comp: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame({"code": sorted(members)})
 
 
+def _upload_shadow_oss(out_clock_dir: Path, td: str, clock: str) -> None:
+    """影子产物上传 OSS: eileen-shadow/{y}/{ym}/{d}/{d}_{clock}/ 双产品仓位 CSV
+    + audit.json + shadow_summary.json —— pod 重建不丢, 跨日可回看对比。
+    FACTOR_OSS_UPLOAD_ENABLED=false 时跳过(测试 pod 安全)。"""
+    try:
+        import oss2
+
+        if os.environ.get("FACTOR_OSS_UPLOAD_ENABLED", "true").lower() not in {
+                "1", "true", "yes", "y", "on"}:
+            logger.info("[eileen-shadow] OSS 上传已禁用(FACTOR_OSS_UPLOAD_ENABLED), 跳过")
+            return
+        endpoint = os.environ.get("OSS_ENDPOINT", "")
+        ak_id = os.environ.get("OSS_ACCESS_KEY_ID", "")
+        ak_secret = os.environ.get("OSS_ACCESS_KEY_SECRET", "")
+        bucket_name = os.environ.get("OSS_RESULT_BUCKET", "stock-mdl-data-result")
+        if not all([endpoint, ak_id, ak_secret]):
+            logger.warning("[eileen-shadow] OSS 凭据不全, 跳过上传")
+            return
+        auth = oss2.Auth(ak_id, ak_secret)
+        bucket = oss2.Bucket(auth, endpoint.replace("https://", "").replace("http://", ""),
+                             bucket_name)
+        for f in sorted(out_clock_dir.iterdir()):
+            if f.is_file():
+                key = f"eileen-shadow/{td[:4]}/{td[:6]}/{td}/{td}_{clock}/{f.name}"
+                bucket.put_object(key, f.read_bytes())
+                logger.info("[eileen-shadow] uploaded oss://%s/%s (%dB)",
+                            bucket_name, key, f.stat().st_size)
+    except Exception as exc:
+        logger.error("[eileen-shadow] 影子产物 OSS 上传失败: %s", exc)
+
+
 # ── 主流程 ────────────────────────────────────────────────────────────
 
 def _init_state(engine, td: str) -> Dict:
@@ -858,8 +889,10 @@ def run_eileen_shadow_clock(engine, st: Dict, clock: str) -> None:
             logger.info("[eileen-shadow] %s %s %s: %s | audit=%s", td, clock, p,
                         lines[-1], json.dumps(audit, ensure_ascii=False, default=str)[:800])
     _alert("[eileen-shadow] " + td + " " + clock, "\n".join(lines))
-    (Path(str(st["out_dir"])) / f"{td}_{clock}" / "shadow_summary.json").write_text(
+    out_clock_dir = Path(str(st["out_dir"])) / f"{td}_{clock}"
+    (out_clock_dir / "shadow_summary.json").write_text(
         json.dumps({"clock": clock, "seconds": seconds, "sources": src,
                     "universe": len(uni), "prices": len(px), "price_src": px_src,
                     "accounts": summary_accts},
                    ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    _upload_shadow_oss(out_clock_dir, td, clock)
