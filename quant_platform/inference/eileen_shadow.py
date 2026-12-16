@@ -520,15 +520,17 @@ def _init_state(engine, td: str) -> Dict:
     v2cols = list(cfg["v2"])
     need_db = list(dict.fromkeys(list(cfg["daily_basic"]) + list(cfg["position"]["daily_basic_extra"])))
 
-    # 账本路径重写到可写目录(包要求账本持久可写、重启沿用; "生成目标即记账",
-    # 影子账本在 work 目录下与真实交易隔离)。日内不要切换账本 —— 只在初始化
-    # 时重写一次, 且仅当路径不同(同路径幂等, 不动 mtime)。
+    # 账本路径重写到可写目录。包 README: "ledger_path 指向同一个本地持久可写
+    # SQLite 文件" —— 双产品必须共用同一账本(分开会报 eileen pair needs shared
+    # state database), 账本内按账户+产品分账。"生成目标即记账", 影子账本在
+    # work 目录下与真实交易隔离。日内不要切换账本 —— 只在初始化时重写一次,
+    # 且仅当路径不同(同路径幂等, 不动 mtime)。
+    shared_ledger = str(work / "ledger" / "turnover.sqlite3")
     for prod in PRODUCTS:
         f = pkg_dir / f"optimizer_{prod}.json"
         conf = json.loads(f.read_bytes())
-        want = str(work / "ledger" / f"turnover_{prod}.sqlite3")
-        if conf.get("ledger_path") != want:
-            conf["ledger_path"] = want
+        if conf.get("ledger_path") != shared_ledger:
+            conf["ledger_path"] = shared_ledger
             tmp = f.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(conf, indent=2))
             os.replace(tmp, f)
