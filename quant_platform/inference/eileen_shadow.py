@@ -686,20 +686,28 @@ def _prewarm_init(engine, td: str) -> None:
 
 
 def _clock_delay(clock: str) -> float:
-    """逐档触发延迟(秒, 负数=提前)。
+    """逐档触发延迟(秒, 负数=提前)。原则: 影子推理绝不与老调仓抢资源。
 
-    全局默认 EILEEN_SHADOW_DELAY_SEC=180(等分钟因子落盘 + 避开 14:50 推单)。
-    开盘档 093000 专用默认 -240(09:26 提前触发): 输入全是 T-1/T-2 全天因子,
-    只差计价用的最新价 —— 09:25 竞价已撮合、09:26 SHM 已有今日价(与老链路
-    auction_fetch 同节奏), 且赶在 09:30 推单之前算完, 完全不碰订单窗口。
-    逐档可用 EILEEN_SHADOW_DELAY_{HHMMSS} 覆盖(如 =0 → 09:30 整)。
+    实测全市场池(≈5000 只)单次 inference_products 用时 ~342s, 加初始化余量
+    每档预留 ~7 分钟。老链路订单敏感窗 = 09:10 预计算 / 09:26 竞价取价 /
+    09:30 开盘推单 / 14:50-14:51 尾盘调仓 / 15:10 日频:
+      093000 专用默认 -1800 → 09:00 触发, ~09:06 算完(输入全是 T-1/T-2 全天
+        因子, 与盘中无关; 计价用 T-1 收盘兜底 —— 竞价价只影响影子账本计价,
+        不影响仓位; 预热 08:55-09:05 内完成则触发即算);
+      145000 专用默认 -480 → 14:42 触发, ~14:48 算完, 避开 14:50 老调仓
+        (v2 分钟档取 14:41 标签, 滞后 ~10min < 15min 上限);
+      其余档默认 +120 → 档后 2 分钟触发(094500=09:47, 103000=10:32,
+        113000=11:32, 133000=13:32), 都落在老链路空闲窗口。
+    逐档可用 EILEEN_SHADOW_DELAY_{HHMMSS} 覆盖(如 =0 → 档位整点)。
     """
     v = _env(f"EILEEN_SHADOW_DELAY_{clock}", "").strip()
     if v:
-        return _env_float(f"EILEEN_SHADOW_DELAY_{clock}", 180)
+        return _env_float(f"EILEEN_SHADOW_DELAY_{clock}", 120)
     if clock == "093000":
-        return -240.0
-    return _env_float("EILEEN_SHADOW_DELAY_SEC", 180)
+        return -1800.0
+    if clock == "145000":
+        return -480.0
+    return _env_float("EILEEN_SHADOW_DELAY_SEC", 120)
 
 
 def run_eileen_shadow_tick(engine) -> None:

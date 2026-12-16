@@ -58,7 +58,7 @@ def shadow():
 def _tick(shadow, now, **env):
     ran = []
     st = {"done": set(), "day": "20261217"}
-    base = {"EILEEN_SHADOW_ENABLED": "1", "EILEEN_SHADOW_DELAY_SEC": "180"}
+    base = {"EILEEN_SHADOW_ENABLED": "1", "EILEEN_SHADOW_DELAY_SEC": "120"}
     base.update(PAUSE_ENV)
     base.update(env)
     with mock.patch.dict(os.environ, base, clear=False), \
@@ -71,24 +71,32 @@ def _tick(shadow, now, **env):
     return ran, init, run
 
 
-def test_shadow_open_clock_fires_at_0926(shadow):
-    # 开盘档专用 -240s 延迟: 09:26:00 起可触发(竞价价已可用, 早于 09:30 推单),
-    # 09:25:45 还不行
-    ran, init, run = _tick(shadow, _at(9, 25, 45))
+def test_shadow_open_clock_fires_at_0900(shadow):
+    # 开盘档专用 -1800s 延迟: 09:00 触发, ~09:06 算完 —— 完全避开老链路
+    # 09:10 预计算 / 09:26 竞价 / 09:30 推单(输入全是 T-1/T-2 全天因子)
+    ran, init, run = _tick(shadow, _at(8, 59, 45), EILEEN_SHADOW_PREWARM_STOP="08:50")
     assert ran == []
     run.assert_not_called()
-    ran, init, run = _tick(shadow, _at(9, 26, 5))
+    ran, init, run = _tick(shadow, _at(9, 0, 5))
     assert ran == ["093000"]
     init.assert_called_once()
     run.assert_called_once()
 
 
-def test_shadow_intraday_clock_uses_global_180s(shadow):
-    # 盘中档仍走全局 180s: 10:30 档触发时刻 10:33:00, 10:32:59 不触发
-    ran, _, run = _tick(shadow, _at(10, 32, 59), EILEEN_SHADOW_CLOCKS="103000")
+def test_shadow_tail_clock_fires_at_1442(shadow):
+    # 尾盘档专用 -480s: 14:42 触发, ~14:48 算完, 避开老 14:50 调仓
+    ran, _, run = _tick(shadow, _at(14, 41, 50), EILEEN_SHADOW_CLOCKS="145000")
+    assert ran == []
+    ran, _, run = _tick(shadow, _at(14, 42, 10), EILEEN_SHADOW_CLOCKS="145000")
+    assert ran == ["145000"]
+
+
+def test_shadow_intraday_clock_uses_global_120s(shadow):
+    # 盘中档走全局 120s: 10:30 档触发时刻 10:32:00, 10:31:59 不触发
+    ran, _, run = _tick(shadow, _at(10, 31, 59), EILEEN_SHADOW_CLOCKS="103000")
     assert ran == []
     run.assert_not_called()
-    ran, _, run = _tick(shadow, _at(10, 33, 5), EILEEN_SHADOW_CLOCKS="103000")
+    ran, _, run = _tick(shadow, _at(10, 32, 5), EILEEN_SHADOW_CLOCKS="103000")
     assert ran == ["103000"]
 
 
@@ -143,7 +151,8 @@ def test_shadow_prewarm_stops_at_0905(shadow):
         called.append(td)
         return {"done": set(), "day": td}
 
-    with mock.patch.dict(os.environ, {**PAUSE_ENV, "EILEEN_SHADOW_ENABLED": "1"}, clear=False), \
+    with mock.patch.dict(os.environ, {**PAUSE_ENV, "EILEEN_SHADOW_ENABLED": "1",
+                                      "EILEEN_SHADOW_CLOCKS": "130000"}, clear=False), \
             mock.patch.object(shadow, "datetime", _FakeDT(_at(9, 6))), \
             mock.patch.object(shadow, "_init_state", side_effect=fake_init), \
             mock.patch.object(shadow, "_alert"):
