@@ -481,14 +481,17 @@ def _v2_intraday_frame(engine, td: str, clock: str, v2cols: list,
     return (df[list(v2cols)], latest, len(cands)), None
 
 
-def _universe_df(comp: pd.DataFrame, tradable: set, v1snap: pd.DataFrame,
-                 v2codes) -> pd.DataFrame:
-    """股票池 = 中证全指(000985)成分股(最新可得组合日, 一般 T-1)
-    ∩ 当日可交易 ∩ 双因子(v1+v2)可得。"""
+def _universe_df(comp: pd.DataFrame) -> pd.DataFrame:
+    """股票池 = 中证全指(000985)成分股全截面(最新可得组合日, 一般 T-1)。
+
+    按接入说明: "code 列为完整、唯一的当档截面，不按产品成分裁剪"，
+    "不可买卖的证券由平台控制资格，不给可执行报价" —— 停牌/涨跌停/因子
+    缺失由模型与报价侧处理, 池本身不做任何裁剪。(曾用 v1∩v2∩tradable
+    交集裁剪, 因各源代码格式差异把池裁成空, 已删。)"""
     q = comp[comp["INDEX_CODE"].astype(str).str[:6] == "000985"]
     latest = q["TS"].max() if len(q) else None
     members = set(q.loc[q["TS"] == latest, "ID_QI"].astype(str)) if latest else set()
-    return pd.DataFrame({"code": sorted(set(v1snap["ID_QI"]) & set(v2codes) & tradable & members)})
+    return pd.DataFrame({"code": sorted(members)})
 
 
 # ── 主流程 ────────────────────────────────────────────────────────────
@@ -584,11 +587,11 @@ def _init_state(engine, td: str) -> Dict:
         limits[c6] = (float((c * (1 + Decimal(pct))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
                       float((c * (1 - Decimal(pct))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)))
 
-    def universe(v1snap, v2codes):
-        # 单次调用契约: 股票池=中证全指成分股(最新可得组合日, 一般 T-1) ——
-        # eileen(4) 一次调用出双产品(000985/932000)仓位, 全指/2K 各自的池由
-        # 模型结合 index_composition_df 内部处理, 不再各调一次各传各的池
-        return _universe_df(comp, tradable, v1snap, v2codes)
+    def universe():
+        # 单次调用契约: 股票池=中证全指成分股全截面 —— eileen 一次调用出双产品
+        # (000985/932000)仓位, 全指/2K 各自的池由模型结合 index_composition_df
+        # 内部处理; 平台只在报价/涨跌停上控制资格, 池不裁剪
+        return _universe_df(comp)
 
     state = dict(
         day=td, t1=t1, t2=t2, eileen=eileen, f1=f1, v2cols=v2cols,
@@ -780,7 +783,7 @@ def run_eileen_shadow_clock(engine, st: Dict, clock: str) -> None:
         prev = {"v1": st["v1_t2"], "v2": st["v2_t2"], "trading_days": st["cal_open"]}
         cur = {"v1": st["v1_t1"], "v2": st["v2_t1"]}
         dbu = st["daily_open"]
-        uni = st["universe"](st["v1_t1"], _norm_code6(st["v2_t1"]["ID_QI"]))
+        uni = st["universe"]()
         src = {"v1_now": "T-1全天", "v2_now": "T-1全天"}
     else:
         got = _latest_v1_intraday(engine, td, clock, st["f1"])
@@ -794,7 +797,7 @@ def run_eileen_shadow_clock(engine, st: Dict, clock: str) -> None:
         prev = {"v1": st["v1_t1"], "v2": st["v2_t1"], "trading_days": st["cal_later"]}
         cur = {"v1": cur_v1, "v2": cur_v2}
         dbu = st["daily_later"]
-        uni = st["universe"](cur_v1, _norm_code6(cur_v2["ID_QI"]))
+        uni = st["universe"]()
         src = {"v1_now": f"{td}_{v1_label}", "v2_now": f"{td}_≤{v2_label}×{v2_files}档"}
 
     px_map = engine._snapshot_latest_prices() or {}

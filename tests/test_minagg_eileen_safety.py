@@ -407,34 +407,28 @@ def test_eileen_clocks_example_outside_default_blackout(mc):
 
 def test_universe_is_allshare_constituents(shadow):
     import pandas as pd
-    comp = pd.DataFrame({
-        "TS": ["20261215", "20261215", "20261216", "20261216"],
-        "INDEX_CODE": ["000985", "932000", "000985", "000985"],
-        "ID_QI": ["600000", "000001", "600000", "600285"],
-        "weight": [0.1, 0.2, 0.1, 0.05],
-    })
-    tradable = {"600000", "600285", "000001"}
-    v1 = pd.DataFrame({"ID_QI": ["600000", "600285", "000001"]})
-    uni = shadow._universe_df(comp, tradable, v1, ["600000", "600285"])
-    # 取最新组合日(20261216)的 000985 成分 ∩ 可交易 ∩ 双因子可得
-    assert uni["code"].tolist() == ["600000", "600285"]
+
+    comp = pd.DataFrame({"TS": ["20261215"] * 3 + ["20261216"] * 2,
+                         "INDEX_CODE": ["000985"] * 4 + ["932000"],
+                         "ID_QI": ["000001", "600000", "300750", "688001", "000002"]})
+    uni = shadow._universe_df(comp)
+    # 最新组合日(20261216)的 000985 成分({688001}), 全截面 —— 不裁剪
+    assert uni["code"].tolist() == ["688001"]
+
+
 
 
 def test_universe_falls_back_to_latest_day_with_constituents(shadow):
     import pandas as pd
-    comp = pd.DataFrame({
-        "TS": ["20261216", "20261215", "20261215"],
-        "INDEX_CODE": ["932000", "000985", "000985"],
-        "ID_QI": ["000001", "600000", "600285"],
-        "weight": [0.2, 0.1, 0.05],
-    })
-    tradable = {"600000", "600285", "000001"}
-    v1 = pd.DataFrame({"ID_QI": ["600000", "600285"]})
-    uni = shadow._universe_df(comp, tradable, v1, ["600000", "600285"])
-    assert uni["code"].tolist() == ["600000", "600285"]
+
+    comp = pd.DataFrame({"TS": ["20261214", "20261215"],
+                         "INDEX_CODE": ["000985", "932000"],
+                         "ID_QI": ["000001", "000002"]})
+    uni = shadow._universe_df(comp)
+    # 最新可得组合日没有 000985 → 回退到上一个有成分的日子
+    assert uni["code"].tolist() == ["000001"]
 
 
-# ── 身份行 TS 形态: v5.13.x 契约(前10位=YYYY-MM-DD) ──────────────────
 
 
 def test_market_ident_compact_ts_normalized(mc):
