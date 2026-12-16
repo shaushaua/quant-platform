@@ -643,3 +643,19 @@ def test_composition_weights_normalized_to_one(shadow, tmp_path):
     # T-1 保留全部指数, 历史日只留 000985
     assert set(cp[cp["TS"] == "20261216"]["INDEX_CODE"]) == {"000300"}
     assert set(cp[cp["TS"] == "20261215"]["INDEX_CODE"]) == {"000985"}
+
+
+def test_norm_code6_strips_exchange_suffix(shadow):
+    import pandas as pd
+
+    s = pd.Series(["688090.XSHG", "301611.XSHE", "601126.SH", "300394.SZ", "000001", 600000])
+    out = shadow._norm_code6(s).tolist()
+    assert out == ["688090", "301611", "601126", "300394", "000001", "600000"]
+
+
+def test_dashed_day_col_normalizes_compact_ts(shadow):
+    import pandas as pd
+
+    s = pd.Series(["20261216", "2026-12-16", "20261216 15:00:00", "2026-12-16 00:00:00"])
+    out = shadow._dashed_day_col(s).tolist()
+    assert out == ["2026-12-16"] * 4

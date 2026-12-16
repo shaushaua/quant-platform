@@ -122,6 +122,29 @@ def _ymd(day: str) -> str:
     return f"{day[:4]}-{day[4:6]}-{day[6:]}"
 
 
+def _norm_code6(series) -> "pd.Series":
+    """证券代码归一到 6 位: 剥交易所后缀(688090.XSHG / 601126.SH / 000001)再补零。
+
+    实测来源差异: live-factors daily 用 XXX.XSHG/XSHE; eileen_min_agg_batch2
+    2026-12-16 起的批用 XXX.SH/.SZ(早前批次是 6 位裸码); daily_basic/composition
+    是 6 位裸码。交集类逻辑必须先归一, 否则股票池恒空。"""
+    return series.astype(str).str.split(".", expand=False).str[0].str.zfill(6)
+
+
+def _dashed_day_col(series) -> "pd.Series":
+    """TS 日列归一到 YYYY-MM-DD: 紧凑 20261216 / 带杠 2026-12-16 通吃。
+
+    OSS daily_basic 的 TS 自 2026-12 起是紧凑字符串(minagg 策略回调同坑,
+    见 minagg_clock._dashed_day_ts); 只按前 10 位切片不改正紧凑形态。"""
+    def fix(v):
+        s = str(v)[:10]
+        if s.count("-") >= 2:
+            return s
+        d = "".join(ch for ch in s if ch.isdigit())[:8]
+        return f"{d[:4]}-{d[4:6]}-{d[6:]}" if len(d) == 8 else s
+    return series.astype(str).map(fix)
+
+
 def _at(day: str, h: int, m: int) -> pd.Timestamp:
     return pd.Timestamp(f"{_ymd(day)} {h:02d}:{m:02d}:00", tz=TZ)
 
@@ -264,7 +287,10 @@ def oss2_iter(bucket, prefix):
 def _load_daily_basic(dat, cache: Path, need_db, sessions) -> pd.DataFrame:
     key = cache / f"daily_basic_{sessions[0]}_{sessions[-1]}.parquet"
     if key.is_file():
-        return pd.read_parquet(key)
+        db = pd.read_parquet(key)
+        db["TS"] = _dashed_day_col(db["TS"])
+        db["ID_QI"] = _norm_code6(db["ID_QI"])
+        return db[use]
     use = list(dict.fromkeys(need_db + ["SECURITY_ID", "SEC_SHORT_NAME", "volume"]))
     parts = []
     for s in sessions:
@@ -272,14 +298,14 @@ def _load_daily_basic(dat, cache: Path, need_db, sessions) -> pd.DataFrame:
         if len(df):
             parts.append(df)
     db = pd.concat(parts, ignore_index=True)
-    db["TS"] = db["TS"].astype(str).str.slice(0, 10)
+    db["TS"] = _dashed_day_col(db["TS"])
     db["UPDATE_TIME"] = db["UPDATE_TIME"].astype(str).str.slice(0, 19)
     db.loc[db["UPDATE_TIME"].isin(["nan", "NaT", "None"]), "UPDATE_TIME"] = None
-    db["ID_QI"] = db["ID_QI"].astype(str).str.zfill(6)
+    db["ID_QI"] = _norm_code6(db["ID_QI"])
     # 契约: 按日和 ID_QI 唯一(同日重跑/补传文件去重, 保留最后一份)
     db = db.drop_duplicates(subset=["TS", "ID_QI"], keep="last")
     db.to_parquet(key, index=False)
-    return db[use]
+    return db[use]            # 缓存存原始形态, 读取路径统一归一
 
 
 def _load_composition(dat, cache: Path, sessions, t1) -> pd.DataFrame:
@@ -299,7 +325,7 @@ def _load_composition(dat, cache: Path, sessions, t1) -> pd.DataFrame:
     cp["INDEX_CODE"] = cp["INDEX_CODE"].astype(str).str[:6]
     cp["TS"] = pd.to_datetime(cp["TS"].astype(str).str[:8], format="%Y%m%d").dt.strftime("%Y%m%d")
     cp["weight"] = cp["weight"].astype(float)
-    cp["ID_QI"] = cp["ID_QI"].astype(str).str.zfill(6)
+    cp["ID_QI"] = _norm_code6(cp["ID_QI"])
     # 契约: 每个指数权重为小数、合计 1 —— 按 (TS, INDEX_CODE) 归一化兜底
     sums = cp.groupby(["TS", "INDEX_CODE"])["weight"].transform("sum")
     good = sums > 0
@@ -336,7 +362,9 @@ def _load_v1_daily(res, cache: Path, day: str, f1: list) -> pd.DataFrame:
     """v1 全天: 引擎 daily-feature/daily.parquet → TradingDay/Time/ID_QI + F1。"""
     key = cache / f"v1_daily_{day}.parquet"
     if key.is_file():
-        return pd.read_parquet(key)
+        df = pd.read_parquet(key)
+        df["ID_QI"] = _norm_code6(df["ID_QI"])
+        return df
     df = _read_pq(res, f"live-factors/{day[:4]}/{day[:6]}/{day}/daily-feature/daily.parquet")
     if df.empty:
         raise RuntimeError(f"{day} 无引擎 daily-feature(15:10 产物)")
@@ -345,7 +373,7 @@ def _load_v1_daily(res, cache: Path, day: str, f1: list) -> pd.DataFrame:
         raise RuntimeError(f"{day} daily-feature F_ 列与 eileen v1 清单不匹配")
     df["TradingDay"] = day
     df["Time"] = 1500
-    df["ID_QI"] = df["ID_QI"].astype(str).str.zfill(6)
+    df["ID_QI"] = _norm_code6(df["ID_QI"])
     df = df[["TradingDay", "Time", "ID_QI"] + f1]
     df.to_parquet(key, index=False)
     return df
@@ -360,7 +388,9 @@ def _load_v2_daily(res, cache: Path, day: str, v2cols: list) -> pd.DataFrame:
     (如交易员回补了实盘已产出的日子)按 (ID_QI, TS) 去重, 保证幂等。"""
     key = cache / f"v2_daily_{day}.parquet"
     if key.is_file():
-        return pd.read_parquet(key)
+        df = pd.read_parquet(key)
+        df["ID_QI"] = _norm_code6(df["ID_QI"])
+        return df
     prefix = f"eileen_min_agg_batch2/{day[:4]}/{day[:6]}/{day}/"
     parts = []
     for k in oss2_iter(res, prefix):
@@ -372,7 +402,7 @@ def _load_v2_daily(res, cache: Path, day: str, v2cols: list) -> pd.DataFrame:
         raise RuntimeError(f"{day} 无 min-agg 全天因子({prefix})")
     df = pd.concat(parts, ignore_index=True)
     df["TS"] = pd.to_datetime(df["TS"], utc=True).dt.tz_convert(TZ)
-    df["ID_QI"] = df["ID_QI"].astype(str).str.zfill(6)
+    df["ID_QI"] = _norm_code6(df["ID_QI"])
     df = df.drop_duplicates(subset=["ID_QI", "TS"], keep="last")
     cols = [c for c in v2cols if c in df.columns]
     df = df[cols]
@@ -402,7 +432,7 @@ def _latest_v1_intraday(engine, td: str, clock: str, f1: list,
         return None
     df["TradingDay"] = td
     df["Time"] = int(label[:2] + label[2:4])
-    df["ID_QI"] = df["ID_QI"].astype(str).str.zfill(6)
+    df["ID_QI"] = _norm_code6(df["ID_QI"])
     return df[["TradingDay", "Time", "ID_QI"] + f1], label
 
 
@@ -445,7 +475,7 @@ def _v2_intraday_frame(engine, td: str, clock: str, v2cols: list,
         return None, "分钟档全部读取失败"
     df = pd.concat(parts, ignore_index=True)
     df["TS"] = pd.to_datetime(df["TS"], utc=True).dt.tz_convert(TZ)
-    df["ID_QI"] = df["ID_QI"].astype(str).str.zfill(6)
+    df["ID_QI"] = _norm_code6(df["ID_QI"])
     df = df.drop_duplicates(subset=["ID_QI", "TS"], keep="last")
     df = df[df["TS"] < _at(td, ch, cm)]
     return (df[list(v2cols)], latest, len(cands)), None
@@ -750,7 +780,7 @@ def run_eileen_shadow_clock(engine, st: Dict, clock: str) -> None:
         prev = {"v1": st["v1_t2"], "v2": st["v2_t2"], "trading_days": st["cal_open"]}
         cur = {"v1": st["v1_t1"], "v2": st["v2_t1"]}
         dbu = st["daily_open"]
-        uni = st["universe"](st["v1_t1"], st["v2_t1"]["ID_QI"].astype(str).str[:6])
+        uni = st["universe"](st["v1_t1"], _norm_code6(st["v2_t1"]["ID_QI"]))
         src = {"v1_now": "T-1全天", "v2_now": "T-1全天"}
     else:
         got = _latest_v1_intraday(engine, td, clock, st["f1"])
@@ -764,7 +794,7 @@ def run_eileen_shadow_clock(engine, st: Dict, clock: str) -> None:
         prev = {"v1": st["v1_t1"], "v2": st["v2_t1"], "trading_days": st["cal_later"]}
         cur = {"v1": cur_v1, "v2": cur_v2}
         dbu = st["daily_later"]
-        uni = st["universe"](cur_v1, cur_v2["ID_QI"].astype(str).str[:6])
+        uni = st["universe"](cur_v1, _norm_code6(cur_v2["ID_QI"]))
         src = {"v1_now": f"{td}_{v1_label}", "v2_now": f"{td}_≤{v2_label}×{v2_files}档"}
 
     px_map = engine._snapshot_latest_prices() or {}
