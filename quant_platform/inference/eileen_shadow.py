@@ -232,6 +232,39 @@ def _work_dir(engine) -> Path:
     return Path(base)
 
 
+class _V1Adapter:
+    """V1 历史源适配: 我们发布的 live-factors/{y}/{ym}/{d}/daily-feature/daily.parquet
+    (F_*_150000 后缀宽表, 无 datetime 列) → 包 PlatformOSS.factors 期望的分片形态。
+    包默认前缀 protected-eillen-intraday-strategy 在我们 OSS 不存在(2026-12-17
+    会话首验踩中 "missing or duplicate files"); v2 前缀 eileen_min_agg_batch2
+    与交易员离线批一致无需适配。daily/composition 直接透传。"""
+
+    def __init__(self, base):
+        self.base = base
+
+    def daily(self, day, latest):
+        return self.base.daily(day, latest)
+
+    def composition(self, day):
+        return self.base.composition(day)
+
+    def factors(self, day, kind, fcols=None):
+        if kind != "v1":
+            yield from self.base.factors(day, kind)
+            return
+        if fcols is None:
+            from ..inference.eileen import INPUT_CONFIG
+            fcols = [c for c in INPUT_CONFIG["v1"] if c.startswith("F_")]
+        raw = ["ID_QI"] + [f"{c}_150000" for c in fcols]
+        df = self.base.table(
+            self.base.api.OSS_RESULT_BUCKET,
+            f"live-factors/{day[:4]}/{day[:6]}/{day}/daily-feature/daily.parquet",
+            raw)
+        df = df.rename(columns={f"{c}_150000": c for c in fcols})
+        df["datetime"] = pd.Timestamp(f"{day[:4]}-{day[4:6]}-{day[6:]} 15:00:00")
+        yield df
+
+
 # ── 会话服务(常驻单例) ───────────────────────────────────────────────
 
 def _ensure_service(engine):
@@ -259,10 +292,10 @@ def _ensure_service(engine):
             tmp.write_text(json.dumps(conf, indent=2))
             os.replace(tmp, f)
 
-    from ..inference.examples.eileen_session import DailyEileen, PublishedWindows
+    from ..inference.examples.eileen_session import DailyEileen, PlatformOSS, PublishedWindows
 
     svc = DailyEileen(output_dir=str(work / "products"), calendar_for=_calendar_for,
-                      owned_window_root=live_root)
+                      owned_window_root=live_root, source=_V1Adapter(PlatformOSS()))
     svc.start()
     _STATE["service"] = svc
     _STATE["windows"] = PublishedWindows(live_root)

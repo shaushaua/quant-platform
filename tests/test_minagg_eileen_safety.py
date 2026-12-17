@@ -496,3 +496,28 @@ def test_shadow_day_rollover_clears_stale_done(shadow, tmp_path):
         shadow.run_eileen_shadow_tick(eng)
     # 旧 done_all 不压制今天: run_slot 实际执行
     assert svc.run_slot.called
+
+
+def test_v1_adapter_renames_suffix_and_adds_datetime(shadow):
+    # 会话包默认 V1 前缀在我们 OSS 不存在; 适配器把 daily-feature 宽表
+    # (F_*_150000) 转成包期望的分片形态(裸 F_ 列 + datetime=当日 15:00)
+    import pandas as pd
+
+    cfg_f = ["F_aaa", "F_bbb"]
+    fake = pd.DataFrame({"ID_QI": ["600000.XSHG", "000001.XSHE"],
+                         "F_aaa_150000": [1.0, 2.0], "F_bbb_150000": [3.0, 4.0]})
+    base = mock.MagicMock()
+    base.table.return_value = fake
+    got = list(shadow._V1Adapter(base).factors("20261216", "v1", fcols=cfg_f))
+    assert len(got) == 1
+    df = got[0]
+    assert list(df.columns) == ["ID_QI", "F_aaa", "F_bbb", "datetime"]
+    assert df["datetime"].iloc[0] == pd.Timestamp("2026-12-16 15:00:00")
+    base.table.assert_called_once()
+    args = base.table.call_args[0]
+    assert args[1].endswith("2026/202612/20261216/daily-feature/daily.parquet")
+    assert args[2] == ["ID_QI", "F_aaa_150000", "F_bbb_150000"]
+    # v2 透传给 base
+    with mock.patch.object(base, "factors", return_value=iter(["x"])) as mf:
+        assert list(shadow._V1Adapter(base).factors("20261216", "v2")) == ["x"]
+        mf.assert_called_once_with("20261216", "v2")
