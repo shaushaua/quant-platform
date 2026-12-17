@@ -155,7 +155,13 @@ def _scan_pool_files(shm_dir: str) -> Dict:
 
 
 def _publish_v2_window(store, labels, live_root: Path, day: str, start: str, stop: str) -> None:
-    """[start, stop) 窗口 → eileen v2 增量 parquet(列投影 + 原子重命名)。"""
+    """[start, stop) 窗口 → eileen v2 增量 parquet(列投影 + 原子重命名)。
+
+    分钟文件是 Arrow IPC(MinuteStore 用 pa.ipc.new_file 写) —— 读必须走
+    pa.ipc.open_file, 用 parquet 读 09:45 首次窗口发布即 ArrowInvalid
+    (2026-12-17 夜归档回放实锤); 产出仍写 parquet(PublishedWindows.read_v2
+    用 pd.read_parquet 消费)。"""
+    import pyarrow as pa
     import pyarrow.parquet as pq
 
     from ..inference.eileen import INPUT_CONFIG
@@ -169,7 +175,7 @@ def _publish_v2_window(store, labels, live_root: Path, day: str, start: str, sto
             f = store.file(label)
             if not f.is_file():
                 raise RuntimeError(f"v2 窗口缺分钟 {label}({f})")
-            parts.append(pq.read_table(f, columns=v2cols))
+            parts.append(pa.ipc.open_file(f).read_all().select(v2cols))
     if not parts:
         raise RuntimeError(f"v2 窗口空 [{start},{stop})")
     table = pa_concat(parts)
