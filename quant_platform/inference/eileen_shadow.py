@@ -256,6 +256,20 @@ def _fallback_close_prices(td: str) -> "pd.Series":
     return pd.Series(dtype="float64")
 
 
+def _fallback_limits(td: str) -> Dict:
+    """引擎涨跌停表为空(测试节点连不上 MySQL mkt_limit)时的 T-1 收盘合成兜底。
+
+    板别: 科创(68)/创业(30) ±20%, 其余 ±10%(ST/新股不可知 —— 影子链不出单,
+    只影响成交模拟体感)。引擎格式: {code: (high_limit, low_limit)}。
+    2026-12-17 夜验: .so 的 account_snapshot 对 px 与 limits 做联合可用性
+    检查, 任一为空都报 "eileen quotes unavailable"。"""
+    out: Dict = {}
+    for c, p in _fallback_close_prices(td).items():
+        f = 0.20 if c[:2] in ("68", "30") else 0.10
+        out[c] = (round(p * (1 + f), 2), round(p * (1 - f), 2))
+    return out
+
+
 def _work_dir(engine) -> Path:
     base = _env("EILEEN_SHADOW_WORK_DIR",
                 str(Path(str(getattr(engine, "output_path", "/data/factors"))) / "eileen-shadow"))
@@ -420,6 +434,8 @@ def run_eileen_shadow_tick(engine) -> None:
             px = _fallback_close_prices(td)
             px_src = "T-1收盘兜底" if len(px) else "空(无行情)"
         limits = getattr(engine, "_daily_limit_prices", None) or {}
+        if not limits:
+            limits = _fallback_limits(td)
         accts = _STATE.setdefault("accts", {})
         for p in PRODUCTS:
             accts.setdefault(p, _Account(f"eileen-shadow-{p}",
@@ -459,7 +475,8 @@ def run_eileen_shadow_tick(engine) -> None:
         out_clock_dir.mkdir(parents=True, exist_ok=True)
         (out_clock_dir / "shadow_summary.json").write_text(
             json.dumps({"clock": label, "seconds": seconds, "universe": len(uni),
-                        "prices": len(px), "price_src": px_src, "accounts": summary_accts},
+                        "prices": len(px), "price_src": px_src, "limits": len(limits),
+                        "accounts": summary_accts},
                        ensure_ascii=False, indent=1, default=str), encoding="utf-8")
         _alert("[eileen-shadow] " + td + " " + label, "\n".join(lines))
         _upload_shadow_oss(out_clock_dir, td, label)

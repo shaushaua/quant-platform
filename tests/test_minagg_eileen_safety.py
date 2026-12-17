@@ -509,6 +509,47 @@ def test_fallback_close_prices_reads_prior_daily_basic(shadow):
         shadow._STATE.pop("pxfb_day", None)
 
 
+def test_fallback_limits_boards_and_format(shadow):
+    # T-1 收盘合成涨跌停: 引擎格式 {code: (high, low)}; 68/30 板 ±20% 其余 ±10%
+    with mock.patch.object(shadow, "_fallback_close_prices",
+                           return_value=pd.Series({"600000": 10.0, "688001": 50.0, "300750": 100.0})):
+        lim = shadow._fallback_limits("20261218")
+    assert lim == {"600000": (11.0, 9.0), "688001": (60.0, 40.0), "300750": (120.0, 80.0)}
+
+
+def test_shadow_tick_empty_limits_fall_back(shadow, tmp_path):
+    # 引擎涨跌停表为空(测试节点无 MySQL mkt_limit) → 合成兜底进 context
+    import pandas as pd
+
+    svc = mock.MagicMock()
+    svc.status = ("20261218", "ready")
+    tb = pd.DataFrame({"code": ["600000"], "position": [0.5],
+                       "target_volume": [1000], "buy_volume": [1000], "sell_volume": [0]})
+    tb.attrs["audit"] = {}
+    captured = {}
+
+    def _cap(clock, uni, contexts, **kw):
+        captured.update({p: dict(ctx.meta["limit_prices"]) for p, ctx in contexts.items()})
+        return {"000985": tb, "932000": tb.copy()}
+
+    svc.run_slot.side_effect = _cap
+    eng = _mk_engine("20261218")
+    eng.output_path = str(tmp_path)
+    eng._snapshot_latest_prices = lambda: {"600000.XSHG": 10.0}
+    eng._daily_limit_prices = {}                     # 空 —— 测试节点真实形态
+    with mock.patch.object(shadow, "_ensure_service", return_value=(svc, mock.MagicMock())), \
+            mock.patch.object(shadow, "_universe", return_value=pd.DataFrame({"code": ["600000"]})), \
+            mock.patch.object(shadow, "_fallback_limits",
+                              return_value={"600000": (11.0, 9.0)}), \
+            mock.patch.object(shadow, "_alert"), \
+            mock.patch.object(shadow, "_upload_shadow_oss"), \
+            mock.patch.object(shadow, "datetime", _FakeDT(datetime(2026, 12, 18, 9, 33, 30))), \
+            mock.patch.dict(os.environ, _session_env(
+                EILEEN_SHADOW_WORK_DIR=str(tmp_path / "eileen-shadow")), clear=False):
+        shadow.run_eileen_shadow_tick(eng)
+    assert captured["000985"] == {"600000": (11.0, 9.0)}
+
+
 def test_shadow_service_not_ready_skips_with_alert(shadow, tmp_path):
     svc = mock.MagicMock()
     svc.status = ("20261218", "failed")
