@@ -117,8 +117,18 @@ echo "[entrypoint] Starting native engine..."
 python -m quant_platform.live_engine.native_engine &
 engine_pid=$!
 
+# minagg 流式生产器(交易员 2026-12-17 minagg_stream_v2): 独立进程, 只读 shm,
+# 不持引擎锁。失败只告警退出, 不拖垮引擎; MINAGG_STREAM_ENABLED!=1 完全不启。
+if [ "${MINAGG_STREAM_ENABLED:-0}" = "1" ]; then
+    echo "[entrypoint] Starting minagg stream producer..."
+    TRADING_DAY="$(date +%Y%m%d)" python -m quant_platform.live_engine.minagg_stream \
+        >> "${LOG_DIR}/minagg_stream.log" 2>&1 &
+    stream_pid=$!
+    echo "[entrypoint] minagg stream producer started (pid=$stream_pid)"
+fi
+
 wait -n "$collector_pid" "$engine_pid" 2>/dev/null || true
 echo "[entrypoint] One process exited, shutting down..."
-kill "$collector_pid" "$engine_pid" 2>/dev/null || true
+kill "$collector_pid" "$engine_pid" ${stream_pid:-} 2>/dev/null || true
 wait
 exit 1

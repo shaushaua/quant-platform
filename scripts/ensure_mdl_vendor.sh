@@ -75,3 +75,35 @@ for f in eileen_min_agg_batch2.py FEATURES.txt result_schema.arrow verify_loaded
 done
 
 test -f vendor/strategy/eileen_min_agg_batch2/eileen_min_agg_batch2.py
+
+# ── 交易员 minagg 流式生产器(minagg_stream_v2 rc1, 70MB/92 文件不入库) ──
+# 清单=包自带 SHA256SUMS.txt: 先拉清单, 逐文件下载, 再整包 sha256sum -c 校验。
+# 镜像内由 Dockerfile 对 SHA256SUMS.txt 本体 sha 钉版(换版=OSS 覆盖+改那行)。
+STREAM_OSS_DIR="${STREAM_OSS_DIR:-oss://quant-mdl-data/vendor/strategy/minagg_stream_v2}"
+STREAM_HTTP_DIR="${STREAM_HTTP_DIR:-https://quant-mdl-data.oss-cn-hangzhou.aliyuncs.com/vendor/strategy/minagg_stream_v2}"
+STREAM_SHA256SUMS_SHA="${STREAM_SHA256SUMS_SHA:-3b8b86177a164d4d5d0615da12d768024ea43ada8af33b8794ef425748b19826}"
+
+mkdir -p vendor/strategy/minagg_stream_v2
+download_artifact \
+  vendor/strategy/minagg_stream_v2/SHA256SUMS.txt \
+  "${STREAM_HTTP_DIR}/SHA256SUMS.txt" \
+  "${STREAM_OSS_DIR}/SHA256SUMS.txt" \
+  "STREAM_SHA256SUMS"
+
+actual_sha="$(sha256sum vendor/strategy/minagg_stream_v2/SHA256SUMS.txt | awk '{print $1}')"
+if [ "${actual_sha}" != "${STREAM_SHA256SUMS_SHA}" ]; then
+  echo "[vendor] SHA256SUMS.txt sha mismatch: ${actual_sha} != ${STREAM_SHA256SUMS_SHA}" >&2
+  exit 1
+fi
+
+# SHA256SUMS 行格式: <sha256>  <相对路径>(含子目录, 如 oss_minute_fields/xxx.so)
+grep -v 'SHA256SUMS.txt' vendor/strategy/minagg_stream_v2/SHA256SUMS.txt | awk '{print $2}' | while read -r f; do
+  download_artifact \
+    "vendor/strategy/minagg_stream_v2/${f}" \
+    "${STREAM_HTTP_DIR}/${f}" \
+    "${STREAM_OSS_DIR}/${f}" \
+    "STREAM_${f}"
+done
+
+(cd vendor/strategy/minagg_stream_v2 && sha256sum -c SHA256SUMS.txt --quiet)
+test -f vendor/strategy/minagg_stream_v2/libcalc.so

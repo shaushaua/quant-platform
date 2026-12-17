@@ -71,208 +71,9 @@ def _tick(shadow, now, **env):
     return ran, init, run
 
 
-def test_shadow_open_clock_fires_at_0900(shadow):
-    # 开盘档专用 -1800s 延迟: 09:00 触发, ~09:06 算完 —— 完全避开老链路
-    # 09:10 预计算 / 09:26 竞价 / 09:30 推单(输入全是 T-1/T-2 全天因子)
-    ran, init, run = _tick(shadow, _at(8, 59, 45), EILEEN_SHADOW_PREWARM_STOP="08:50")
-    assert ran == []
-    run.assert_not_called()
-    ran, init, run = _tick(shadow, _at(9, 0, 5))
-    assert ran == ["093000"]
-    init.assert_called_once()
-    run.assert_called_once()
-
-
-def test_shadow_tail_clock_fires_at_1442(shadow):
-    # 尾盘档专用 -480s: 14:42 触发, ~14:48 算完, 避开老 14:50 调仓
-    ran, _, run = _tick(shadow, _at(14, 41, 50), EILEEN_SHADOW_CLOCKS="145000")
-    assert ran == []
-    ran, _, run = _tick(shadow, _at(14, 42, 10), EILEEN_SHADOW_CLOCKS="145000")
-    assert ran == ["145000"]
-
-
-def test_shadow_intraday_clock_uses_global_120s(shadow):
-    # 盘中档走全局 120s: 10:30 档触发时刻 10:32:00, 10:31:59 不触发
-    ran, _, run = _tick(shadow, _at(10, 31, 59), EILEEN_SHADOW_CLOCKS="103000")
-    assert ran == []
-    run.assert_not_called()
-    ran, _, run = _tick(shadow, _at(10, 32, 5), EILEEN_SHADOW_CLOCKS="103000")
-    assert ran == ["103000"]
-
-
-def test_shadow_per_clock_delay_env_override(shadow):
-    # EILEEN_SHADOW_DELAY_093000=0 → 09:30 整触发(覆盖专用默认 -240)
-    ran, _, run = _tick(shadow, _at(9, 29, 59), EILEEN_SHADOW_DELAY_093000="0")
-    assert ran == []
-    ran, _, run = _tick(shadow, _at(9, 30, 5), EILEEN_SHADOW_DELAY_093000="0")
-    assert ran == ["093000"]
-    run.assert_called_once()
-
-
-def test_shadow_done_clocks_skip_to_next(shadow):
-    shadow._STATE.update(day="20261217", done_all={"093000"})
-    ran, _, run = _tick(shadow, _at(9, 48))
-    assert ran == ["094500"]
-    run.assert_called_once()
-
-
-def test_shadow_day_rollover_clears_stale_done_all(shadow):
-    # 昨日的 done_all 不能压制今天的档(进程跨日存活场景)
-    shadow._STATE.update(day="20261216",
-                         done_all={"093000", "094500", "103000", "113000", "133000", "145000"})
-    ran, init, _ = _tick(shadow, _at(9, 33))
-    assert ran == ["093000"]
-    init.assert_called_once()
-
-
-def test_shadow_prewarms_before_first_clock(shadow):
-    called = []
-
-    def fake_init(engine, td):
-        called.append(td)
-        return {"done": set(), "day": td}
-
-    with mock.patch.dict(os.environ, {**PAUSE_ENV, "EILEEN_SHADOW_ENABLED": "1"}, clear=False), \
-            mock.patch.object(shadow, "datetime", _FakeDT(_at(8, 55))), \
-            mock.patch.object(shadow, "_init_state", side_effect=fake_init), \
-            mock.patch.object(shadow, "_alert"):
-        shadow.run_eileen_shadow_tick(_mk_engine())
-        shadow.run_eileen_shadow_tick(_mk_engine())
-    # 08:55 未到任何档: 第一 tick 预热, 第二 tick 已就绪(且在 5 分钟重试间隔内)不再初始化
-    assert called == ["20261217"]
-    assert shadow._STATE["state"]["day"] == "20261217"
-
-
-def test_shadow_prewarm_stops_at_0905(shadow):
-    # 09:05 截止后不再起预热(老链路 09:10 open_precompute 之前必须让路)
-    called = []
-
-    def fake_init(engine, td):
-        called.append(td)
-        return {"done": set(), "day": td}
-
-    with mock.patch.dict(os.environ, {**PAUSE_ENV, "EILEEN_SHADOW_ENABLED": "1",
-                                      "EILEEN_SHADOW_CLOCKS": "130000"}, clear=False), \
-            mock.patch.object(shadow, "datetime", _FakeDT(_at(9, 6))), \
-            mock.patch.object(shadow, "_init_state", side_effect=fake_init), \
-            mock.patch.object(shadow, "_alert"):
-        shadow.run_eileen_shadow_tick(_mk_engine())
-    assert called == []
-    assert "state" not in shadow._STATE
-
-
-def test_shadow_prewarm_cutoff_env_overridable(shadow):
-    called = []
-
-    def fake_init(engine, td):
-        called.append(td)
-        return {"done": set(), "day": td}
-
-    with mock.patch.dict(os.environ, {**PAUSE_ENV, "EILEEN_SHADOW_ENABLED": "1",
-                                      "EILEEN_SHADOW_PREWARM_STOP": "09:10"}, clear=False), \
-            mock.patch.object(shadow, "datetime", _FakeDT(_at(9, 6))), \
-            mock.patch.object(shadow, "_init_state", side_effect=fake_init), \
-            mock.patch.object(shadow, "_alert"):
-        shadow.run_eileen_shadow_tick(_mk_engine())
-    assert called == ["20261217"]
-
-
-def test_shadow_init_failure_alerts_once_and_retries(shadow):
-    calls = {"n": 0}
-
-    def boom(engine, td):
-        calls["n"] += 1
-        raise RuntimeError("无 minagg 全天因子")
-
-    alerts = []
-    with mock.patch.dict(os.environ, {**PAUSE_ENV, "EILEEN_SHADOW_ENABLED": "1"}, clear=False), \
-            mock.patch.object(shadow, "datetime", _FakeDT(_at(9, 33))), \
-            mock.patch.object(shadow, "_init_state", side_effect=boom), \
-            mock.patch.object(shadow, "_alert", side_effect=lambda t, x: alerts.append(t)):
-        shadow.run_eileen_shadow_tick(_mk_engine())
-        shadow._STATE["done_all"].clear()          # 模拟下一档再来
-        shadow.run_eileen_shadow_tick(_mk_engine())
-    assert calls["n"] == 2                          # 每档都重试(重试命中缓存, 便宜)
-    assert alerts.count("[eileen-shadow] 初始化失败(今日只告警一次, 之后每档/每5分钟重试)") == 1
-
-
-def test_shadow_busy_alert_rate_limited(shadow):
-    shadow._STATE.update(day="20261217")
-    # 先占住运行锁, 制造"上一档未完成"
-    assert shadow._RUNNING.acquire(blocking=False)
-    alerts = []
-    try:
-        with mock.patch.dict(os.environ, {**PAUSE_ENV, "EILEEN_SHADOW_ENABLED": "1"}, clear=False), \
-                mock.patch.object(shadow, "datetime", _FakeDT(_at(9, 33))), \
-                mock.patch.object(shadow, "_alert", side_effect=lambda t, x: alerts.append(t)):
-            for _ in range(5):
-                shadow.run_eileen_shadow_tick(_mk_engine())
-    finally:
-        shadow._RUNNING.release()
-    assert len(alerts) == 1                         # 10 分钟内只告警一条
-
-
-def test_shadow_paused_by_file(shadow):
-    import tempfile
-    from pathlib import Path
-
-    with tempfile.TemporaryDirectory() as d:
-        pf = Path(d) / "PAUSE_NEW_FACTOR"
-        pf.write_text("早盘异常, 中午关掉\n", encoding="utf-8")
-        ran, init, run = _tick(shadow, _at(9, 33), NEW_FACTOR_PAUSE_FILE=str(pf))
-        assert ran == []
-        init.assert_not_called()
-        run.assert_not_called()
-        # 恢复: 删除文件后下一档继续(停掉的档不回补)
-        pf.unlink()
-        ran2, _, run2 = _tick(shadow, _at(9, 48))
-        assert ran2 == ["094500"]
-        run2.assert_called_once()
-
-
-# ── _calendar: 盘中 T-0 不在 OSS daily_basic ─────────────────────────
-
-
 def _cal_keys(days):
     return [f"{y}/{d[:6]}/{d}/{d}_daily_basic_data.parquet"
             for y in ("2025", "2026") for d in days if d.startswith(y)]
-
-
-def test_calendar_appends_today_when_missing(shadow, tmp_path):
-    keys = _cal_keys(["20261214", "20261215", "20261216"])
-    fake = mock.MagicMock()
-    with mock.patch.object(shadow, "oss2_iter",
-                           side_effect=lambda dat, prefix: iter(k for k in keys if k.startswith(prefix))) as it:
-        days = shadow._calendar(fake, tmp_path, "20261217")
-        assert it.call_count > 0
-        n = it.call_count
-        days2 = shadow._calendar(fake, tmp_path, "20261217")
-        assert it.call_count == n                  # 缓存已含 T, 不再列远端
-    assert days == days2
-    assert days[-3:] == ["20261215", "20261216", "20261217"]   # T-2 / T-1 / T
-
-
-def test_calendar_cache_without_today_gets_refreshed(shadow, tmp_path):
-    # 旧的永久缓存(不含 T)必须被识别为过期并重列回写
-    import pandas as pd
-
-    pd.DataFrame({"day": ["20261215", "20261216"]}).to_parquet(
-        tmp_path / "calendar.parquet", index=False)
-    keys = _cal_keys(["20261215", "20261216"])
-    fake = mock.MagicMock()
-    with mock.patch.object(shadow, "oss2_iter",
-                           side_effect=lambda dat, prefix: iter(k for k in keys if k.startswith(prefix))) as it:
-        days = shadow._calendar(fake, tmp_path, "20261217")
-        assert it.call_count > 0
-    assert "20261217" in days
-    # 重列后缓存被回写, 再读直接命中(不再触碰远端)
-    with mock.patch.object(shadow, "oss2_iter",
-                           side_effect=lambda dat, prefix: (_ for _ in ()).throw(AssertionError("不应再列远端"))):
-        days2 = shadow._calendar(fake, tmp_path, "20261217")
-    assert days2 == days
-
-
-# ── minagg tick: 黑名单 / 481ms 等待 / 开关 / 去重 ───────────────────
 
 
 @pytest.fixture
@@ -414,47 +215,6 @@ def test_eileen_clocks_example_outside_default_blackout(mc):
 # ── 股票池: 中证全指成分股(单次调用契约) ─────────────────────────────
 
 
-def test_universe_is_allshare_constituents(shadow):
-    import pandas as pd
-
-    comp = pd.DataFrame({"TS": ["20261215"] * 3 + ["20261216"] * 2,
-                         "INDEX_CODE": ["000985"] * 4 + ["932000"],
-                         "ID_QI": ["000001", "600000", "300750", "688001", "000002"]})
-    uni = shadow._universe_df(comp)
-    # 最新组合日(20261216)的 000985 成分({688001}), 全截面 —— 不裁剪
-    assert uni["code"].tolist() == ["688001"]
-
-
-
-
-def test_universe_falls_back_to_latest_day_with_constituents(shadow):
-    import pandas as pd
-
-    comp = pd.DataFrame({"TS": ["20261214", "20261215"],
-                         "INDEX_CODE": ["000985", "932000"],
-                         "ID_QI": ["000001", "000002"]})
-    uni = shadow._universe_df(comp)
-    # 最新可得组合日没有 000985 → 回退到上一个有成分的日子
-    assert uni["code"].tolist() == ["000001"]
-
-
-def test_px_series_strips_exchange_suffix(shadow):
-    # 2026-12-17 实盘首跑: 引擎 _snapshot_latest_prices 的键是 _states 原生码
-    # (带 .XSHG/.XSHE 后缀), 直接 zfill 不剥后缀 → latest_prices 与包内
-    # 6 位码价格表撞键, 报 "eileen conflicting price keys"
-    import pandas as pd
-
-    px = shadow._px_series({"600000.XSHG": 12.5, "000001.XSHE": 9.9,
-                            "300750": 0.0, "688001.SH": 201.0})
-    assert sorted(px.index.tolist()) == ["000001", "600000", "688001"]
-    assert px["600000"] == 12.5 and px["000001"] == 9.9
-    assert shadow._px_series({}) is not None and shadow._px_series(None).empty
-    # 兜底路径(T-1 收盘)不受影响: 6 位码原样保留
-    assert shadow._px_series({"000002": 1.5}).index.tolist() == ["000002"]
-
-
-
-
 def test_market_ident_compact_ts_normalized(mc):
     # OSS daily_basic 2026-12-16 起为紧凑串 "20261216": 合成 T-0 身份帧必须输出带杠形态,
     # 否则策略 CALLBACK_DAILY_IDENTITY_DATE_MISMATCH 整批拒绝
@@ -508,61 +268,6 @@ def test_pause_switch_transition_alerts_once_per_tag(tmp_path):
 
 # ── 2026-12-16 新版 eileen 包契约适配 ────────────────────────────────
 
-
-class _V2Files:
-    """在 output_path/minagg-feature 下铺分钟档文件。TS 按 pod 实测的真实形态
-    写入: tz-aware Asia/Shanghai(策略输出即如此, 与 eileen 契约"上海时区时间戳"
-    一致; to_datetime(utc=True) 对 tz-aware 输入是正确的恒等归一)。"""
-
-    def __init__(self, tmp_path, td="20261217"):
-        import pandas as pd
-
-        self.pd = pd
-        self.dir = tmp_path / "minagg-feature"
-        self.dir.mkdir(parents=True)
-        self.td = td
-
-    def write(self, label, rows):
-        f = self.dir / f"{self.td}_{label}.parquet"
-        self.pd.DataFrame(rows).to_parquet(f, index=False)
-        return f
-
-
-def test_v2_intraday_concat_all_minutes_strictly_before_clock(shadow, tmp_path):
-    import pandas as pd
-
-    eng = _mk_engine()
-    eng.output_path = str(tmp_path)
-    vf = _V2Files(tmp_path)
-    base = {"ID_QI": "000001", "f_x": 1.0, "TS": None}
-    # 093100 / 093200 / 094400 三档; 094400 与 093100 同股同刻写两遍 → 去重
-    vf.write("093100", [{"ID_QI": "000001", "f_x": 1.0,
-                          "TS": pd.Timestamp("2026-12-17 09:31:00", tz="Asia/Shanghai")}])
-    vf.write("093200", [{"ID_QI": "000001", "f_x": 2.0,
-                          "TS": pd.Timestamp("2026-12-17 09:32:00", tz="Asia/Shanghai")}])
-    vf.write("094400", [{"ID_QI": "000001", "f_x": 3.0,
-                          "TS": pd.Timestamp("2026-12-17 09:44:00", tz="Asia/Shanghai")}]
-             * 2)                                   # 重复行 → drop_duplicates
-    vf.write("150000", [{"ID_QI": "000001", "f_x": 9.0,
-                          "TS": pd.Timestamp("2026-12-17 15:00:00", tz="Asia/Shanghai")}])   # >= clock 不应入选
-    got, err = shadow._v2_intraday_frame(eng, "20261217", "094500", ["TS", "ID_QI", "f_x"], 15)
-    assert err is None and got is not None
-    df, latest, n_files = got
-    assert latest == "094400" and n_files == 3      # 150000 不算候选
-    ts = shadow.pd if hasattr(shadow, "pd") else pd
-    assert len(df) == 3                              # 0931/0932/0944 各一行
-    assert df["TS"].max() < ts.Timestamp("2026-12-17 09:45:00", tz=shadow.TZ)
-    assert set(df["f_x"]) == {1.0, 2.0, 3.0}         # 重复行去掉了, 15:00 排除了
-
-
-def test_v2_intraday_staleness_gate(shadow, tmp_path):
-    vf = _V2Files(tmp_path)
-    vf.write("103000", [{"ID_QI": "000001", "f_x": 1.0,
-                         "TS": __import__("pandas").Timestamp("2026-12-17 10:30:00")}])
-    eng = _mk_engine()
-    eng.output_path = str(tmp_path)
-    got, err = shadow._v2_intraday_frame(eng, "20261217", "145000", ["TS", "ID_QI", "f_x"], 15)
-    assert got is None and "滞后" in err             # 10:30 距 14:50 = 260min
 
 
 def test_account_evolve_by_returned_volumes(shadow):
@@ -688,49 +393,106 @@ def test_minagg_daily_uploads_full_day_to_oss(mc, tmp_path):
     assert (tmp_path / "minagg-feature" / f"{td}_daily.parquet").is_file()
 
 
-def test_composition_weights_normalized_to_one(shadow, tmp_path):
+
+# ── 会话版影子(eileen 2026-12-17 包) ─────────────────────────────────
+
+def test_shadow_clock_delays_default_around_old_windows(shadow):
+    # 0930→+180s 避开老链路 09:30 推单; 1450→+120s 避开 14:50/14:51 老调仓
+    # (v2 窗口 14:50 边界届时已由 minagg_stream 发布完整); 其余 +120s
+    assert shadow._clock_delay("093000") == 180.0
+    assert shadow._clock_delay("094500") == 120.0
+    assert shadow._clock_delay("130000") == 120.0
+    assert shadow._clock_delay("145000") == 120.0
+    with mock.patch.dict(os.environ, {"EILEEN_SHADOW_DELAY_093000": "-60"}):
+        assert shadow._clock_delay("093000") == -60.0
+
+
+def _session_env(**extra):
+    base = {"EILEEN_SHADOW_ENABLED": "1", "EILEEN_SHADOW_CLOCKS": "093000",
+            "EILEEN_SHADOW_DELAY_093000": "-3600", "EILEEN_SHADOW_WORK_DIR": "/tmp/esh-t"}
+    base.update(extra)
+    return base
+
+
+def test_shadow_tick_runs_slot_and_marks_done(shadow, tmp_path):
     import pandas as pd
 
-    parts = {
-        "2026/202612/20261216/20261216_composition.parquet":
-            pd.DataFrame({"TS": ["20261216"] * 3,
-                          "INDEX_CODE": ["000300.XSHG"] * 3,
-                          "ID_QI": ["000001", "600000", "601398"],
-                          "weight": [30.0, 30.0, 40.0]}),      # 百分数形态 → 归一到 1
-        "2026/202612/20261215/20261215_composition.parquet":
-            pd.DataFrame({"TS": ["20261215"] * 2,
-                          "INDEX_CODE": ["000985.XSHG"] * 2,
-                          "ID_QI": ["000001", "600000"],
-                          "weight": [0.5, 0.5]}),
-    }
-
-    def fake_iter(bucket, prefix):
-        yield from parts
-
-    def fake_read(bucket, key, columns=None):
-        return parts[key]
-
-    with mock.patch.object(shadow, "oss2_iter", side_effect=fake_iter), \
-            mock.patch.object(shadow, "_read_pq", side_effect=fake_read):
-        cp = shadow._load_composition(None, tmp_path, ["20261215", "20261216"], "20261216")
-    g = cp.groupby(["TS", "INDEX_CODE"])["weight"].sum()
-    assert ((g - 1.0).abs() < 1e-12).all()           # 每指数合计 1
-    # T-1 保留全部指数, 历史日只留 000985
-    assert set(cp[cp["TS"] == "20261216"]["INDEX_CODE"]) == {"000300"}
-    assert set(cp[cp["TS"] == "20261215"]["INDEX_CODE"]) == {"000985"}
+    svc = mock.MagicMock()
+    svc.status = ("20261218", "ready")
+    tb = pd.DataFrame({"code": ["600000"], "position": [0.5],
+                       "target_volume": [1000], "buy_volume": [1000], "sell_volume": [0]})
+    tb.attrs["audit"] = {"plan_id": "p1", "fees": 5.0, "risk_breach": False}
+    svc.run_slot.return_value = {"000985": tb, "932000": tb.copy()}
+    eng = _mk_engine("20261218")
+    eng.output_path = str(tmp_path)
+    eng._snapshot_latest_prices = lambda: {"600000.XSHG": 10.0}
+    eng._daily_limit_prices = {}
+    with mock.patch.object(shadow, "_ensure_service", return_value=(svc, mock.MagicMock())), \
+            mock.patch.object(shadow, "_universe", return_value=pd.DataFrame({"code": ["600000"]})), \
+            mock.patch.object(shadow, "_alert"), \
+            mock.patch.object(shadow, "_upload_shadow_oss"), \
+            mock.patch.object(shadow, "datetime", _FakeDT(datetime(2026, 12, 18, 9, 0, 30))), \
+            mock.patch.dict(os.environ, _session_env(
+                EILEEN_SHADOW_WORK_DIR=str(tmp_path / "eileen-shadow")), clear=False):
+        shadow.run_eileen_shadow_tick(eng)
+    assert svc.run_slot.called and "093000" in shadow._STATE["done_all"]
+    a = shadow._STATE["accts"]["000985"]
+    assert a.cash == 2e7 - 10000.0 - 5.0
+    summary = tmp_path / "eileen-shadow" / "products" / "20261218_093000" / "shadow_summary.json"
+    assert summary.is_file()
 
 
-def test_norm_code6_strips_exchange_suffix(shadow):
+def test_shadow_service_not_ready_skips_with_alert(shadow, tmp_path):
+    svc = mock.MagicMock()
+    svc.status = ("20261218", "failed")
+    eng = _mk_engine("20261218")
+    eng.output_path = str(tmp_path)
+    alerts = []
+    with mock.patch.object(shadow, "_ensure_service", return_value=(svc, mock.MagicMock())), \
+            mock.patch.object(shadow, "_alert", side_effect=lambda t, x: alerts.append(t)), \
+            mock.patch.object(shadow, "datetime", _FakeDT(datetime(2026, 12, 18, 9, 33, 30))), \
+            mock.patch.dict(os.environ, _session_env(), clear=False):
+        shadow.run_eileen_shadow_tick(eng)
+    assert not svc.run_slot.called
+    assert "093000" in shadow._STATE["done_all"]
+    assert any("会话未就绪" in t for t in alerts)
+
+
+def test_shadow_paused_marks_done_without_run(shadow, tmp_path):
+    svc = mock.MagicMock()
+    svc.status = ("20261218", "ready")
+    eng = _mk_engine("20261218")
+    eng.output_path = str(tmp_path)
+    with mock.patch.object(shadow, "_ensure_service", return_value=(svc, mock.MagicMock())), \
+            mock.patch("quant_platform.live_engine.pause_switch.new_factor_paused",
+                       return_value=(True, "test")), \
+            mock.patch.object(shadow, "datetime", _FakeDT(datetime(2026, 12, 18, 9, 33, 30))), \
+            mock.patch.dict(os.environ, _session_env(), clear=False):
+        shadow.run_eileen_shadow_tick(eng)
+    assert not svc.run_slot.called and "093000" in shadow._STATE["done_all"]
+
+
+def test_shadow_day_rollover_clears_stale_done(shadow, tmp_path):
     import pandas as pd
 
-    s = pd.Series(["688090.XSHG", "301611.XSHE", "601126.SH", "300394.SZ", "000001", 600000])
-    out = shadow._norm_code6(s).tolist()
-    assert out == ["688090", "301611", "601126", "300394", "000001", "600000"]
-
-
-def test_dashed_day_col_normalizes_compact_ts(shadow):
-    import pandas as pd
-
-    s = pd.Series(["20261216", "2026-12-16", "20261216 15:00:00", "2026-12-16 00:00:00"])
-    out = shadow._dashed_day_col(s).tolist()
-    assert out == ["2026-12-16"] * 4
+    shadow._STATE["day"] = "20261215"
+    shadow._STATE["done_all"] = {"093000"}
+    svc = mock.MagicMock()
+    svc.status = ("20261218", "ready")
+    tb = pd.DataFrame({"code": ["600000"], "position": [0.0],
+                       "target_volume": [0], "buy_volume": [0], "sell_volume": [0]})
+    tb.attrs["audit"] = {}
+    svc.run_slot.return_value = {"000985": tb, "932000": tb.copy()}
+    eng = _mk_engine("20261218")
+    eng.output_path = str(tmp_path)
+    eng._snapshot_latest_prices = lambda: {}
+    eng._daily_limit_prices = {}
+    with mock.patch.object(shadow, "_ensure_service", return_value=(svc, mock.MagicMock())), \
+            mock.patch.object(shadow, "_universe", return_value=pd.DataFrame({"code": ["600000"]})), \
+            mock.patch.object(shadow, "_alert"), \
+            mock.patch.object(shadow, "_upload_shadow_oss"), \
+            mock.patch.object(shadow, "datetime", _FakeDT(datetime(2026, 12, 18, 9, 33, 30))), \
+            mock.patch.dict(os.environ, _session_env(), clear=False):
+        shadow.run_eileen_shadow_tick(eng)
+    # 旧 done_all 不压制今天: run_slot 实际执行
+    assert svc.run_slot.called

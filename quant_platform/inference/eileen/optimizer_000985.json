@@ -1,15 +1,15 @@
 {
   "benchmark": "000985",
   "min_constituent_weight": 0.6,
-  "fractions": {
-    "093000": 0.15,
-    "094500": 0.075,
-    "103000": 0.025,
-    "113000": 0.025,
-    "133000": 0.025,
-    "145000": 0.7
-  },
-  "ledger_path": "~/.local/state/eileen/c_v1.sqlite3",
+  "fractions": [
+    0.15,
+    0.075,
+    0.025,
+    0.025,
+    0.025,
+    0.7
+  ],
+  "ledger_path": "<MagicMock name='mock.output_path' id='4534207216'>/eileen-shadow/ledger/turnover.sqlite3",
   "opening_funding_threshold": 0.8,
   "daily_turnover": 0.35,
   "retry": {
@@ -47,5 +47,8 @@
   "vol20": 0.1,
   "cash_low": 0.003,
   "cash_high": 0.005,
+  "specific_strength": 0.0,
+  "trade_l2_multiplier": 0.0,
+  "style_l2_multiplier": 0.0,
   "turnover_budget": 0.3
 }

@@ -108,6 +108,14 @@ COPY quant_platform/ ./quant_platform/
 # minagg 策略(v5.13.3-rc2, MINAGG_STRATEGY_PATH 默认路径 /app/strategy/) + 配套文件
 COPY --from=strategy-assembly /assemble/ /app/strategy/
 
+# minagg 流式生产器(minagg_stream_v2 rc1, 交易员 2026-12-17 包): OSS vendor 拉到
+# vendor/strategy/minagg_stream_v2/(ensure_mdl_vendor.sh, gitignored)。钉版方式 =
+# 包自带 SHA256SUMS.txt 的 sha256(换版 = OSS 覆盖整个前缀 + 改本行 + 脚本里的
+# STREAM_SHA256SUMS_SHA)。进镜像后整包完整性再 sha256sum -c 一次。
+COPY vendor/strategy/minagg_stream_v2/ /app/strategy/minagg_stream/
+RUN echo "3b8b86177a164d4d5d0615da12d768024ea43ada8af33b8794ef425748b19826  /app/strategy/minagg_stream/SHA256SUMS.txt" | sha256sum -c && \
+    cd /app/strategy/minagg_stream && sha256sum -c SHA256SUMS.txt --quiet
+
 ENV LD_LIBRARY_PATH=/opt/native-mdl-collector/lib:/opt/mdl-client
 ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
 ENV MALLOC_ARENA_MAX=1

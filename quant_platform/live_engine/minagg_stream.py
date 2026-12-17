@@ -1,0 +1,292 @@
+"""minagg 流式生产器驱动(独立进程)。
+
+entrypoint 在 MINAGG_STREAM_ENABLED=1 时以
+``python -m quant_platform.live_engine.minagg_stream`` 拉起本进程, 与引擎同 pod
+共享 /data(只读引擎原生 shm, 不碰 NativeEngine._compute_lock —— README_DEV
+明令"不要在锁内等待生产", 行情收集/老策略/交易执行完全独立)。
+
+职责(交易员 2026-12-17 minagg_stream_v2 rc1 契约):
+  1. 每分钟末 +481ms 冻结各 (code,kind) shm 高水位 → freeze.record_frozen
+  2. stream_producer.Producer.produce(label) → MinuteStore 329 列分钟 arrow
+  3. 档位边界(094500/103000/113000/133000/145000)把 [start,stop) 窗口投影成
+     eileen PublishedWindows 协议的 v2 增量 parquet(原子重命名发布)
+  4. 同边界把引擎分钟 F_ 产出({td}_{snap}.csv, 214 F_ 列全覆盖包 v1 清单)
+     转成 v1 快照 parquet 发布
+
+eileen 影子进程经 PublishedWindows(live_root) 消费 3/4 的产物。首跑未在真实
+盘中验证过生产器本体(交易员自验 2024-01-02 回放); 失败即告警退出, 不影响
+老链路。应急: MINAGG_STREAM_ENABLED=0 重启 pod 即完全停用。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Dict, Optional
+
+import pandas as pd
+
+logger = logging.getLogger("quant_platform.live_engine.minagg_stream")
+
+TZ = "Asia/Shanghai"
+# eileen 2026-12-17 包的盘中档位与其数据截止(snapshot_clocks): 窗口右端点
+SNAP_STOPS = ("094500", "103000", "113000", "133000", "145000")
+BUNDLE_DEFAULT = "/app/strategy/minagg_stream"
+
+
+def _env(name, default=""):
+    return os.environ.get(name, default)
+
+
+def _env_int(name, default):
+    try:
+        return int(_env(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _alert(title: str, text: str) -> None:
+    try:
+        from ..utils.notify import feishu_alert
+        feishu_alert(title, text)
+    except Exception:
+        logger.debug("[minagg-stream] feishu alert failed", exc_info=True)
+
+
+def _paused() -> bool:
+    from .pause_switch import new_factor_paused
+    paused, _why = new_factor_paused("minagg_stream")
+    return paused
+
+
+def _setup_bundle():
+    bundle = _env("MINAGG_STREAM_BUNDLE", BUNDLE_DEFAULT)
+    if not Path(bundle, "stream_producer.py").is_file():
+        raise FileNotFoundError(f"minagg_stream bundle missing: {bundle}")
+    if bundle not in sys.path:
+        sys.path.insert(0, bundle)
+    return bundle
+
+
+def _stamp(day: str, label: str) -> pd.Timestamp:
+    return pd.Timestamp(f"{day[:4]}-{day[4:6]}-{day[6:]} {label[:2]}:{label[2:4]}:{label[4:]}",
+                        tz=TZ)
+
+
+def _now() -> pd.Timestamp:
+    return pd.Timestamp.now(tz=TZ)
+
+
+def _pool_codes(day: str):
+    """股票池: T-1 daily_basic(最新可得日) 全截面, SH/SZ A 股, .SH/.SZ 后缀。
+
+    生产器按交易所分桶只支持 SH/SZ; 北交所(8/4/92/43 开头)剔除。"""
+    import oss2
+
+    auth = oss2.Auth(os.environ["OSS_ACCESS_KEY_ID"], os.environ["OSS_ACCESS_KEY_SECRET"])
+    ep = os.environ["OSS_ENDPOINT"].replace("https://", "").replace("http://", "")
+    dat = oss2.Bucket(auth, ep, os.environ.get("OSS_DATA_BUCKET", "quant-mdl-data"))
+    day_ts = pd.Timestamp(f"{day[:4]}-{day[4:6]}-{day[6:]}", tz=TZ)
+    for _ in range(10):
+        prev = (day_ts - pd.Timedelta(days=1)).strftime("%Y%m%d")
+        key = f"{prev[:4]}/{prev[:6]}/{prev}/{prev}_daily_basic_data.parquet"
+        try:
+            buf = dat.get_object(key).read()
+        except oss2.exceptions.NoSuchKey:
+            day_ts -= pd.Timedelta(days=1)
+            continue
+        import io
+
+        df = pd.read_parquet(io.BytesIO(buf), columns=["ID_QI"])
+        codes6 = sorted({str(c).split(".")[0].zfill(6) for c in df["ID_QI"]})
+        out = []
+        for c in codes6:
+            if c[:2] in ("60", "68", "90"):
+                out.append(c + ".SH")
+            elif c[:2] in ("00", "30", "20"):
+                out.append(c + ".SZ")
+        return out, prev
+    raise RuntimeError(f"{day}: 10 天内找不到 daily_basic(池无法确定)")
+
+
+def _boundary_counts(paths, wanted) -> Dict:
+    """+481ms 边界即时读各 shm 文件已提交行数(record_frozen 的 counts 入参)。
+
+    只读 64 字节头, 15k 文件一次 <1s; record_frozen 内部还会复核头一致性。"""
+    from quant_platform.data.native_shm_reader import NativeShmHeader, SHM_HEADER_SIZE
+
+    counts: Dict[tuple, list] = {}
+    for key, val in paths.items():
+        if key not in wanted:
+            continue
+        parts = val if isinstance(val, (list, tuple)) else [val]
+        ns = []
+        for p in parts:
+            with open(p, "rb") as f:
+                head = os.pread(f.fileno(), SHM_HEADER_SIZE, 0)
+            ns.append(NativeShmHeader(head).row_count)
+        counts[key] = ns
+    return counts
+
+
+def _publish_v2_window(store, labels, live_root: Path, day: str, start: str, stop: str) -> None:
+    """[start, stop) 窗口 → eileen v2 增量 parquet(列投影 + 原子重命名)。"""
+    import pyarrow.parquet as pq
+
+    from ..inference.eileen import INPUT_CONFIG
+
+    v2cols = list(INPUT_CONFIG["v2"])
+    start_ts, stop_ts = _stamp(day, start), _stamp(day, stop)
+    parts = []
+    for label in labels:
+        ts = _stamp(day, label)
+        if start_ts <= ts < stop_ts:
+            f = store.file(label)
+            if not f.is_file():
+                raise RuntimeError(f"v2 窗口缺分钟 {label}({f})")
+            parts.append(pq.read_table(f, columns=v2cols))
+    if not parts:
+        raise RuntimeError(f"v2 窗口空 [{start},{stop})")
+    table = pa_concat(parts)
+    out_dir = live_root / day / "v2"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final = out_dir / f"{start}_{stop}.parquet"
+    tmp = final.with_suffix(".parquet.tmp")
+    pq.write_table(table, tmp)
+    os.replace(tmp, final)
+    logger.info("[minagg-stream] v2 窗口 %s_%s 发布: %d 行 -> %s",
+                start, stop, table.num_rows, final.name)
+
+
+def pa_concat(tables):
+    import pyarrow as pa
+
+    if len(tables) == 1:
+        return tables[0]
+    return pa.concat_tables(tables)
+
+
+def _publish_v1_snapshot(day: str, snap: str, live_root: Path) -> None:
+    """引擎分钟 F_ 产出 → eileen v1 快照 parquet(TradingDay/Time/ID_QI + F_ 列)。
+
+    引擎在 snap+~2s 写 {td}_{snap}.csv; 最多等 40s, 缺失告警跳过。"""
+    src = Path(_env("FACTOR_OUTPUT_PATH", "/data/factors")) / f"{day}_{snap}.csv"
+    deadline = time.time() + 40
+    while not src.is_file() and time.time() < deadline:
+        time.sleep(1.0)
+    if not src.is_file():
+        _alert("[minagg-stream] v1 快照缺失", f"{day} {snap}: 引擎分钟产出未落盘 {src}")
+        return
+    df = pd.read_csv(src)
+    df["ID_QI"] = df["ID_QI"].astype(str).str.split(".").str[0].str.zfill(6)
+    df["TradingDay"] = int(day)
+    df["Time"] = int(snap[:4])
+    out_dir = live_root / day / "v1"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final = out_dir / f"{snap}.parquet"
+    tmp = final.with_suffix(".parquet.tmp")
+    df.to_parquet(tmp, index=False)
+    os.replace(tmp, final)
+    logger.info("[minagg-stream] v1 快照 %s 发布: %d 行 -> %s", snap, len(df), final.name)
+
+
+def main() -> int:
+    logging.basicConfig(level=_env("LOG_LEVEL", "INFO"),
+                        format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    day = _env("TRADING_DAY") or datetime.now(TZ).strftime("%Y%m%d")
+    shm_dir = _env("NATIVE_SHM_DIR", "/data/quant/shm")
+    root = Path(_env("MINAGG_STREAM_ROOT", "/data/quant/minagg-stream"))
+    live_root = Path(_env("EILEEN_LIVE_WINDOWS", "/data/quant/eileen-shadow/live_windows"))
+    workers = _env_int("MINAGG_STREAM_WORKERS", 40)
+
+    _setup_bundle()
+    from minute_store import LABELS, MinuteStore  # noqa: E402  (bundle 目录)
+    from quant_platform.data.native_shm_reader import KIND_DEAL, KIND_ORDER, KIND_TICK, scan_shm_dir
+
+    pool, pool_day = _pool_codes(day)
+    logger.info("[minagg-stream] %s 启动: 池 %d 只(基于 %s daily_basic), workers=%d",
+                day, len(pool), pool_day, workers)
+
+    # 首个可生产分钟: 启动晚于当分钟的从下一分钟开始(严禁事后行数重建可见性)
+    now = _now()
+    due = [l for l in LABELS if _stamp(day, l) + pd.Timedelta(milliseconds=481) > now]
+    if not due:
+        logger.info("[minagg-stream] 今日无剩余可生产分钟(已过 %s), 退出", LABELS[-1])
+        return 0
+    first = due[0]
+
+    # 等到首分钟边界并按当时实际存在的 shm 文件裁池(全天缺文件的有 MISSING_PART 风险)
+    target = _stamp(day, first) + pd.Timedelta(milliseconds=500)
+    while True:
+        wait = (target - _now()).total_seconds()
+        if wait <= 0:
+            break
+        time.sleep(min(wait, 5.0))
+    files = scan_shm_dir(shm_dir)
+    have = {c for (c, k) in files if k == KIND_TICK}
+    wanted_kinds = (KIND_TICK, KIND_ORDER, KIND_DEAL)
+    codes = [c for c in pool if c in have and
+             all((c, k) in files for k in wanted_kinds)]
+    dropped = len(pool) - len(codes)
+    if dropped:
+        logger.warning("[minagg-stream] 池裁剪: %d -> %d(缺 shm 文件 %d 只)",
+                       len(pool), len(codes), dropped)
+    if not codes:
+        _alert("[minagg-stream] 无票可产", f"{day}: shm 扫描与池交集为空")
+        return 1
+
+    root.mkdir(parents=True, exist_ok=True)
+    live_root.mkdir(parents=True, exist_ok=True)
+    store = MinuteStore(str(root), day, codes)
+
+    from stream_producer import Producer  # noqa: E402
+
+    last_stop = "000000"
+    with Producer(store, workers=workers) as producer:
+        for label in LABELS[LABELS.index(first):]:
+            if _paused():
+                logger.info("[minagg-stream] 暂停开关生效, 跳过 %s", label)
+                continue
+            boundary = _stamp(day, label) + pd.Timedelta(milliseconds=500)
+            while True:
+                wait = (boundary - _now()).total_seconds()
+                if wait <= 0:
+                    break
+                time.sleep(min(wait, 2.0))
+            t0 = time.monotonic()
+            files = scan_shm_dir(shm_dir)
+            counts = _boundary_counts(files, set(store.codes))
+            from freeze import record_frozen
+
+            try:
+                record_frozen(store, label, files, counts=counts)
+                stats = producer.produce(label)
+            except BaseException as exc:  # 一个 worker 错即关全会话(契约)
+                _alert("[minagg-stream] 生产失败, 会话终止",
+                       f"{day} {label}: {type(exc).__name__}: {str(exc)[:200]} —— "
+                       f"eileen 盘中档将无 v2 增量; 老链路不受影响")
+                logger.exception("[minagg-stream] produce %s 失败", label)
+                return 1
+            logger.info("[minagg-stream] %s 产出 %.1fs: %s", label,
+                        time.monotonic() - t0,
+                        {k: stats[k] for k in ("workers", "seconds", "compute") if k in stats}
+                        if isinstance(stats, dict) else stats)
+            if label in SNAP_STOPS:
+                try:
+                    _publish_v2_window(store, LABELS, live_root, day, last_stop, label)
+                    _publish_v1_snapshot(day, label, live_root)
+                    last_stop = label
+                except BaseException as exc:
+                    _alert("[minagg-stream] 窗口发布失败",
+                           f"{day} {label}: {type(exc).__name__}: {str(exc)[:200]}")
+                    logger.exception("[minagg-stream] 窗口发布 %s 失败", label)
+    logger.info("[minagg-stream] %s 全天完成", day)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

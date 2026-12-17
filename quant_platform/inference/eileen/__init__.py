@@ -2,20 +2,44 @@
 import json
 import os
 import tempfile
-import hashlib
 from datetime import datetime
 from pathlib import Path
 import pandas as pd
+from .codes import code_series,normalize_code,normalize_quotes
 import numpy as np
 _ROOT=Path(__file__).parent
 INPUT_CONFIG=json.loads((_ROOT/"input_config.json").read_bytes())
 PRODUCTS=("000985","932000")
-__all__=["prediction","position","inference","inference_targets","inference_products","targets_to_orders","INPUT_CONFIG"]
+
+def _schedule():
+    clocks=tuple(INPUT_CONFIG["clocks"])
+    snapshots=tuple(INPUT_CONFIG["snapshot_clocks"])
+    if len(clocks)!=6 or len(snapshots)!=6 or tuple(sorted(set(clocks)))!=clocks:
+        raise ValueError("eileen expected six increasing trade times")
+    for i,(trade,data) in enumerate(zip(clocks,snapshots)):
+        for t in (trade,data):
+            if not isinstance(t,str) or len(t)!=6 or datetime.strptime(t,"%H%M%S").strftime("%H%M%S")!=t:
+                raise ValueError("eileen time must be HHMMSS")
+        if trade<data or (i<5 and trade>=snapshots[i+1]) or trade>="150000":
+            raise ValueError("eileen trade time outside snapshot interval")
+        if "113000"<trade<"130000":
+            raise ValueError("eileen trade time during lunch")
+    return clocks,snapshots
+
+_TRADE,_DATA=_schedule()
+
+__all__=["prediction","position","inference","inference_targets","inference_products","INPUT_CONFIG"]
+
+__all__ += ["normalize_code","normalize_quotes"]
 
 def _config(product):
     if product not in PRODUCTS: raise ValueError("eileen benchmark_code must be a six-digit product code")
     cfg=json.loads((_ROOT/f"optimizer_{product}.json").read_bytes())
     if cfg['benchmark']!=product:raise ValueError("eileen product mismatch")
+    parts=cfg["fractions"]
+    if not isinstance(parts,list) or len(parts)!=len(_TRADE):
+        raise ValueError("eileen expected six turnover fractions")
+    cfg["fractions"]=dict(zip(_TRADE,parts))
     return cfg
 
 def _call(mode,day,clock,prev,now,daily,universe,composition,context,predictions=None,product=None):
@@ -31,13 +55,33 @@ def _call(mode,day,clock,prev,now,daily,universe,composition,context,predictions
         if str(context["000985"].account_id)==str(context["932000"].account_id):
             raise ValueError("eileen expected independent accounts")
         cfg={k:_config(k) for k in PRODUCTS}
+    if isinstance(prev,dict) and "session_id" in prev and now is None and clock==_TRADE[0]:
+        now=dict(v1=None,v2=None)
     if not isinstance(prev,dict) or not isinstance(now,dict) or not {"v1","v2","trading_days"}<=prev.keys() or not {"v1","v2"}<=now.keys():
         raise ValueError("eileen prev and current inputs")
-    if datetime.strptime(str(day),"%Y%m%d").strftime("%Y%m%d")!=str(day) or clock not in INPUT_CONFIG["clocks"]:
+    if datetime.strptime(str(day),"%Y%m%d").strftime("%Y%m%d")!=str(day) or clock not in _TRADE:
         raise ValueError("eileen date or end_time")
     if predictions is not None and (predictions.attrs.get("date")!=str(day) or predictions.attrs.get("clock")!=clock):
         raise ValueError("eileen prediction timestamp")
-    return predict(mode,day,clock,prev,now,daily,universe,composition,context,cfg,predictions)
+    snapshot=_DATA[_TRADE.index(clock)]
+    if predictions is not None and predictions.attrs.get("snapshot_clock",snapshot)!=snapshot:
+        raise ValueError("eileen snapshot mismatch")
+    return predict(mode,day,clock,prev,now,daily,universe,composition,context,cfg,predictions,_TRADE,_DATA)
+
+def prepare_session(date_str, end_time, prev_day_factors_df, daily_basic_df, index_composition_df, intraday_factors_df=None):
+    """Warm either the opening slot or the five intraday slots. No ledger access."""
+    label=str(end_time).zfill(6)
+    if label==_TRADE[0] and intraday_factors_df is None:
+        raise ValueError("eileen opening requires both previous sessions")
+    if label!=_TRADE[0] and intraday_factors_df is not None:
+        raise ValueError("eileen do not supply current data for intraday preparation")
+    return _call("prepare",str(date_str),label,prev_day_factors_df,
+                 intraday_factors_df if intraday_factors_df is not None else dict(v1=None,v2=None),
+                 daily_basic_df,None,index_composition_df,None)
+
+
+
+__all__.append("prepare_session")
 
 def _inputs(prev,now,frames):
     if not frames:return prev,now
@@ -56,7 +100,7 @@ def prediction(date_str, end_time, prev_day_factors_df=None, intraday_factors_df
     label = str(end_time).zfill(6)
     result = _call("prediction", date_str, label, prev, now,
                    daily_basic_df, trading_universe_df, index_composition_df, portfolio_context)
-    result.attrs.update(date=str(date_str), clock=label)
+    result.attrs.update(date=str(date_str), clock=label, snapshot_clock=_DATA[_TRADE.index(label)])
     return result
 
 
@@ -81,7 +125,7 @@ def inference_products(date_str, end_time, prev_day_factors_df=None, intraday_fa
                        portfolio_context=None, *, output_dir, **frames):
     """Compute one shared panel, return both targets and publish one directory per clock."""
     day, label = str(date_str), str(end_time).zfill(6)
-    if datetime.strptime(day, "%Y%m%d").strftime("%Y%m%d") != day or label not in INPUT_CONFIG["clocks"]:
+    if datetime.strptime(day, "%Y%m%d").strftime("%Y%m%d") != day or label not in _TRADE:
         raise ValueError("eileen invalid decision date or clock")
     prev, now = _inputs(prev_day_factors_df, intraday_factors_df, frames)
     root = Path(output_dir).expanduser()
@@ -108,67 +152,10 @@ def inference_products(date_str, end_time, prev_day_factors_df=None, intraday_fa
     return tables
 
 
-def _keyed(frame):
-    return frame["code"].astype(str).str.split(".",regex=False).str[0].str.zfill(6)
 
-def targets_to_orders(positions,date_str,end_time,daily_basic_df=None,portfolio_context=None,diagnostics=None,*,benchmark_code=None):
-    """Use signed share deltas, never convert weights to shares a second time."""
-    cols=["code","side","volume","price_type","price","strategy","note"]
-    if positions is None or positions.empty:return pd.DataFrame(columns=cols)
-    a=positions.attrs["audit"]; ctx=portfolio_context
-    if (a["date"]!=str(date_str) or a["clock"]!=str(end_time).zfill(6) or a["account_id"]!=str(ctx.account_id).strip()
-            or a["benchmark"] not in PRODUCTS or (benchmark_code is not None and a["benchmark"]!=benchmark_code)):
-        raise ValueError("eileen wrong account, product or time")
-    key=hashlib.sha256()
-    key.update(json.dumps(a["plan_id"]).encode())
-    key.update(pd.util.hash_pandas_object(positions,index=True).to_numpy().tobytes())
-    if key.hexdigest()!=a["order_digest"]:raise ValueError("eileen target table changed")
-    meta=ctx.meta
-    if (meta.get("positions_usable") is not True or meta.get("positions_stale") or str(meta["date"])!=a["date"]
-            or str(meta["end_time"]).zfill(6)!=a["clock"]):
-        raise ValueError("eileen stale context")
-    held={};sellable={}
-    if len(ctx.positions):
-        x=ctx.positions.copy()
-        x.index=_keyed(x)
-        if not x.index.is_unique:raise ValueError("eileen duplicate holdings")
-        held=x["current_volume" if "current_volume" in x else "qty"].to_dict()
-        sellable=x["available_volume" if "available_volume" in x else "available_qty"].to_dict()
-    bound=os.environ.get("BROKER_ACCOUNT_ID")
-    if bound and bound.strip()!=a["account_id"]:raise ValueError("eileen wrong broker binding")
-    codes=set(positions.code)
-    if any(v>0 and k not in codes for k,v in held.items()):
-        raise ValueError("eileen changed holdings")
-    def mapping(d):
-        out={}
-        for key,val in d.items():
-            code=str(key).split(".")[0].zfill(6)
-            if code in out and out[code]!=val:raise ValueError("eileen conflicting quotes")
-            out[code]=val
-        return out
-    px=mapping(meta["latest_prices"]);limits=mapping(meta["limit_prices"])
-    orders=[];blocked=[]
-    for row in positions.itertuples(index=False):
-        code=row.code
-        if held.get(code,0)+row.buy_volume-row.sell_volume!=row.target_volume or row.sell_volume>sellable.get(code,0):
-            raise ValueError("eileen holdings changed after planning")
-        volume=int(row.buy_volume+row.sell_volume)
-        if volume==0:continue
-        price=float(px.get(code,0));hi,lo=limits.get(code,(0,0))
-        if not np.isfinite([hi,lo,price]).all() or not hi>lo>0 or price<=0 or (row.buy_volume and price>=hi) or (row.sell_volume and price<=lo):
-            blocked.append(code);continue
-        orders.append([code,"buy" if row.buy_volume else "sell",volume,"latest",price,"eileen","eileen_"+a["benchmark"]+"_"+a["plan_id"]])
-    if diagnostics is not None:diagnostics.update(plan_id=a["plan_id"],benchmark=a["benchmark"],blocked_codes=blocked)
-    if blocked:raise ValueError("eileen invalid trade quote, reject entire plan")
-    if len(ctx.account)!=1:raise ValueError("eileen expected one account")
-    cash=float(ctx.account.available_cash.iloc[0])
-    if not np.isfinite(cash) or cash<0:raise ValueError("eileen invalid available cash")
-    buy=sum(row[2]*row[4] for row in orders if row[1]=="buy")
-    sell=sum(row[2]*row[4] for row in orders if row[1]=="sell")
-    fee=a["fees"]/a["gross"] if a["gross"]>0 else 0.
-    if cash+sell-buy-fee*(buy+sell)<-1e-5:raise ValueError("eileen insufficient cash at refreshed prices")
-    orders.sort(key=lambda r:r[1]=="buy")
-    result=pd.DataFrame(orders,columns=cols)
-    result.attrs.update(account_id=a["account_id"],plan_id=a["plan_id"],benchmark=a["benchmark"],blocked_codes=blocked)
-    return result
+def release_history():
+    """Release both prepared inputs in this process without touching the ledger."""
+    from ._eileen import predict
+    return predict("release_history",None,None,None,None,None,None,None,None,None,None,_TRADE,_DATA)
 
+__all__.append("release_history")
