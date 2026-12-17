@@ -255,18 +255,20 @@ _WORKER_STRATEGY: Dict[str, tuple] = {}
 
 
 def _worker_strategy(path: str):
-    """pool worker 内按路径加载策略(进程内缓存)。
+    """pool worker 内按路径加载策略(进程内缓存), 返回 (factor_calculation, info)。
 
     不能用 NE._get_worker_strategy —— 它走 import_strategy_module(模块名协议),
     传 .py 路径时 find_spec 把扩展名当子模块解析, 冷缓存进程必
     ModuleNotFoundError(2026-12-17 pod 独立复现实锤)。与父进程 _load_strategy
-    同用 load_strategy_file 路径式加载。"""
+    同用 load_strategy_file 路径式加载; 返回可调用本体而非模块(调用处直接
+    factor_fn(...) —— 2026-12-17 测试节点冒烟踩中 'module' object is not
+    callable, mock 单测的盲区)。"""
     if path not in _WORKER_STRATEGY:
         from ..strategies.protected_loader import load_strategy_file
         strategy = load_strategy_file(path, "strategy_minagg_live")
         info = dict(getattr(strategy, "FACTOR_INFO", None)
                     or getattr(strategy, "factor_info", None) or {})
-        _WORKER_STRATEGY[path] = (strategy, info)
+        _WORKER_STRATEGY[path] = (strategy.factor_calculation, info)
     return _WORKER_STRATEGY[path]
 
 

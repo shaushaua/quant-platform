@@ -601,6 +601,30 @@ def test_account_rejects_table_without_volume_columns(shadow):
         a.apply_targets(old, pd.Series({"000001": 10.0}))
 
 
+def test_worker_strategy_returns_callable(mc, tmp_path):
+    # 2026-12-17 测试节点冒烟: 曾返回模块本体 → 调用处 TypeError
+    # 'module' object is not callable。真实文件+真实加载(非 mock)断言契约。
+    fake = tmp_path / "fake_strategy.py"
+    fake.write_text(
+        "FACTOR_INFO = {'market_count': 5}\n"
+        "def factor_calculation(dm, codes, day, labels):\n"
+        "    return {c: {'ID_QI': c} for c in codes}\n"
+    )
+    mc._WORKER_STRATEGY.clear()
+    try:
+        fn, info = mc._worker_strategy(str(fake))
+        import types
+        assert callable(fn) and not isinstance(fn, types.ModuleType)
+        assert info == {"market_count": 5}
+        out = fn({}, ["600000.XSHG"], "20261217", ["093600"])
+        assert out == {"600000.XSHG": {"ID_QI": "600000.XSHG"}}
+        # 二次调用走缓存且同对象
+        fn2, _ = mc._worker_strategy(str(fake))
+        assert fn2 is fn
+    finally:
+        mc._WORKER_STRATEGY.clear()
+
+
 def test_minagg_pool_task_uses_args_ident_not_fork_global(mc):
     # 2026-12-17 实盘 10:30: 44 片全空零日志 —— worker 读 NE._market_df
     # (pool 创建时的 fork 快照)拿到空帧静默 return []。修复后身份帧由父进程
