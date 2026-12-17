@@ -149,6 +149,18 @@ def _at(day: str, h: int, m: int) -> pd.Timestamp:
     return pd.Timestamp(f"{_ymd(day)} {h:02d}:{m:02d}:00", tz=TZ)
 
 
+def _px_series(px_map: dict) -> "pd.Series":
+    """引擎实时快照价 → 6 位码 Series。
+
+    _snapshot_latest_prices 的键是引擎 _states 原生码(带 .XSHG/.XSHE 后缀),
+    必须像老链路那样 split(".")[0] 归一(参照 native_engine 同名消费处),
+    否则 latest_prices 后缀码与 daily_basic/limits 的 6 位码在包内价格表
+    撞键 → "eileen conflicting price keys"。2026-12-17 实盘首跑踩中;
+    夜间模拟无行情走 T-1 收盘兜底(干净 6 位码), 未暴露。"""
+    return pd.Series({str(c).split(".")[0].zfill(6): float(v)
+                      for c, v in (px_map or {}).items() if v and float(v) > 0})
+
+
 # ── OSS 小工具(只读 quant-mdl-data / stock-mdl-data-result) ─────────
 
 def _buckets():
@@ -842,7 +854,7 @@ def run_eileen_shadow_clock(engine, st: Dict, clock: str) -> None:
         src = {"v1_now": f"{td}_{v1_label}", "v2_now": f"{td}_≤{v2_label}×{v2_files}档"}
 
     px_map = engine._snapshot_latest_prices() or {}
-    px = pd.Series({str(c).zfill(6): float(v) for c, v in px_map.items() if v and v > 0})
+    px = _px_series(px_map)
     px_src = "实时快照"
     if px.empty and clock == "093000":
         # 09:26 提前触发时竞价快照可能尚未落 SHM —— 用 T-1 收盘兜底计价

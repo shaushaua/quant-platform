@@ -438,6 +438,21 @@ def test_universe_falls_back_to_latest_day_with_constituents(shadow):
     assert uni["code"].tolist() == ["000001"]
 
 
+def test_px_series_strips_exchange_suffix(shadow):
+    # 2026-12-17 实盘首跑: 引擎 _snapshot_latest_prices 的键是 _states 原生码
+    # (带 .XSHG/.XSHE 后缀), 直接 zfill 不剥后缀 → latest_prices 与包内
+    # 6 位码价格表撞键, 报 "eileen conflicting price keys"
+    import pandas as pd
+
+    px = shadow._px_series({"600000.XSHG": 12.5, "000001.XSHE": 9.9,
+                            "300750": 0.0, "688001.SH": 201.0})
+    assert sorted(px.index.tolist()) == ["000001", "600000", "688001"]
+    assert px["600000"] == 12.5 and px["000001"] == 9.9
+    assert shadow._px_series({}) is not None and shadow._px_series(None).empty
+    # 兜底路径(T-1 收盘)不受影响: 6 位码原样保留
+    assert shadow._px_series({"000002": 1.5}).index.tolist() == ["000002"]
+
+
 
 
 def test_market_ident_compact_ts_normalized(mc):
@@ -586,12 +601,45 @@ def test_account_rejects_table_without_volume_columns(shadow):
         a.apply_targets(old, pd.Series({"000001": 10.0}))
 
 
+def test_minagg_pool_task_uses_args_ident_not_fork_global(mc):
+    # 2026-12-17 实盘 10:30: 44 片全空零日志 —— worker 读 NE._market_df
+    # (pool 创建时的 fork 快照)拿到空帧静默 return []。修复后身份帧由父进程
+    # 经 args 传入, 不再碰模块全局; 策略经 _worker_strategy 路径式加载。
+    import pandas as pd
+
+    ident = pd.DataFrame({"ID_QI": ["000001", "600000"],
+                          "SECURITY_ID": ["s1", "s2"],
+                          "TS": ["2026-12-17 09:30:00"] * 2})
+    built = []
+    fake_fn = mock.MagicMock(
+        return_value={"000001": {"ID_QI": "000001"}, "600000": {"ID_QI": "600000"}})
+    with mock.patch.object(mc, "_worker_strategy", return_value=(fake_fn, {})), \
+            mock.patch.object(mc, "_build_stock",
+                              side_effect=lambda code, *a, **k: built.append(code) or object()), \
+            mock.patch("quant_platform.factor.stock_data_builder._ensure_daily_group_cache"):
+        rows = mc._minagg_pool_task((["000001", "600000"], "20261217", "103000",
+                                     ident, {("000001", 1): ["f"]}, "/x/s.py", {}))
+    assert len(rows) == 2
+    assert sorted(built) == ["000001", "600000"]
+
+
+def test_minagg_pool_task_empty_ident_returns_empty(mc):
+    # 空身份帧: 安全返回空并留 ERROR 日志(不再静默)
+    rows = mc._minagg_pool_task((["000001"], "20261217", "103000",
+                                 None, {}, "/x/s.py", {}))
+    assert rows == []
+
+
 def test_minagg_daily_uploads_full_day_to_oss(mc, tmp_path):
     import pandas as pd
 
     td = "20261217"
     eng = _mk_engine(td)
     eng.output_path = str(tmp_path)
+    # 身份帧在父进程合成(2026-12-17 起 pool task 经 args 收身份帧)
+    eng._market_df = pd.DataFrame({"ID_QI": ["000001", "600000"],
+                                   "SECURITY_ID": ["s1", "s2"],
+                                   "TS": ["2026-12-16"] * 2})
     up = []
     with mock.patch.object(mc, "_load_strategy",
                            return_value=(mock.MagicMock(), mock.MagicMock())), \

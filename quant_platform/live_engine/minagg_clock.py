@@ -251,6 +251,25 @@ def _load_strategy():
     return _STRATEGY_CACHE[path]
 
 
+_WORKER_STRATEGY: Dict[str, tuple] = {}
+
+
+def _worker_strategy(path: str):
+    """pool worker 内按路径加载策略(进程内缓存)。
+
+    不能用 NE._get_worker_strategy —— 它走 import_strategy_module(模块名协议),
+    传 .py 路径时 find_spec 把扩展名当子模块解析, 冷缓存进程必
+    ModuleNotFoundError(2026-12-17 pod 独立复现实锤)。与父进程 _load_strategy
+    同用 load_strategy_file 路径式加载。"""
+    if path not in _WORKER_STRATEGY:
+        from ..strategies.protected_loader import load_strategy_file
+        strategy = load_strategy_file(path, "strategy_minagg_live")
+        info = dict(getattr(strategy, "FACTOR_INFO", None)
+                    or getattr(strategy, "factor_info", None) or {})
+        _WORKER_STRATEGY[path] = (strategy, info)
+    return _WORKER_STRATEGY[path]
+
+
 def _alert(title: str, text: str) -> None:
     try:
         from ..utils.notify import feishu_alert
@@ -379,18 +398,20 @@ def _replay_init(date: str, codes: List[str], factor_info: Dict) -> None:
 def _minagg_pool_task(args):
     """引擎 pool worker 任务: 一个分片构建+一次策略调用, 返回行列表。
 
-    与老策略(_compute_code_batch_shm)同一套基础设施: 同一个 pool、同一个
-    _market_df(fork 继承, 零拷贝)、_get_worker_strategy 按路径缓存策略。
-    不走 F_ 的 _normalize_multi_code_batch_results 协议 —— min-agg 盘中
-    返回 {code: row}, 这里直接收集。
+    与老策略(_compute_code_batch_shm)同一个 pool。身份帧由父进程算好经
+    args 传入 —— 不能读 NE._market_df 模块全局: 它是 pool 创建时
+    _worker_init 快照, 引擎日后刷新 self._market_df 不会同步进已 fork 的
+    worker, 读到空/旧帧时整片静默返回 [](2026-12-17 10:30 实盘 44 片
+    全空、零日志的根因)。策略加载用 _worker_strategy 路径式(模块名协议
+    对 .py 路径必炸)。不走 F_ 的 _normalize_multi_code_batch_results
+    协议 —— min-agg 盘中返回 {code: row}, 这里直接收集。
     """
-    codes, date, label, files, strategy_path, feature_env = args
+    codes, date, label, ident_day, files, strategy_path, feature_env = args
     # FEATURE_* 只在本任务期间生效, 用完恢复 —— 同一池 worker 还要跑老 F_
     # 策略, 不能永久改它的回执/缓存目录
     _saved_env = {k: os.environ.get(k) for k in (feature_env or {})}
     for key, val in (feature_env or {}).items():
         os.environ.setdefault(key, val)      # worker 可能先于 parent 设定而 fork
-    import quant_platform.live_engine.native_engine as NE
     from quant_platform.factor.stock_data_builder import _ensure_daily_group_cache
 
     def _restore_env():
@@ -401,19 +422,23 @@ def _minagg_pool_task(args):
                 os.environ[k] = v
 
     try:
-        market = NE._market_df
-        if market is None or market.empty:
+        if ident_day is None or ident_day.empty:
+            logger.error("[minagg] pool task 收到空身份帧 date=%s label=%s "
+                         "(父进程 ident 合成失败?)", date, label)
             return []
-        # 盘中 T-0 daily_basic 未产出 → 合成当日身份帧(live 契约只要三列身份)
-        ident_day = _market_ident_for_day(market, date)
-        if ident_day.empty:
-            return []
+        # _build_df_from_native 读 NE._base_ns 模块全局(缺省 0 → Time 全解成
+        # 1970 → EMPTY_VISIBLE_*)。老链路任务在函数内自设, 本任务同样自设,
+        # 不依赖"同 worker 跑过老任务"的副作用(2026-12-17 独立复现踩中)。
+        import quant_platform.live_engine.native_engine as NE
+        NE._base_ns = pd.Timestamp(date).value
         _ensure_daily_group_cache(ident_day)
-        factor_fn, factor_info = NE._get_worker_strategy(strategy_path, None)
+        factor_fn, factor_info = _worker_strategy(strategy_path)
         own_files = {k: v for k, v in (files or {}).items() if k[0] in set(codes)}
         # 分片内再按 MINAGG_BATCH_STOCKS 分小批(内存受控, 与收盘档同款)
         batch_n = max(1, _env_int("MINAGG_BATCH_STOCKS", 48))
         rows: List[dict] = []
+        n_build_fail = 0
+        n_factor_fail = 0
         for i in range(0, len(codes), batch_n):
             dm = {}
             for code in codes[i:i + batch_n]:
@@ -423,15 +448,25 @@ def _minagg_pool_task(args):
                     sd = None
                 if sd is not None:
                     dm[code] = sd
+                else:
+                    n_build_fail += 1
             if not dm:
                 continue
             try:
                 out = factor_fn(dm, list(dm), date, [label])
             except BaseException:
+                if n_factor_fail == 0:
+                    logger.error("[minagg] pool task 策略调用异常 date=%s label=%s "
+                                 "首批 %d 只:", date, label, len(dm), exc_info=True)
                 out = {}
+                n_factor_fail += 1
             if isinstance(out, dict):
                 rows.extend(r for r in out.values() if isinstance(r, dict))
             dm.clear()
+        if not rows and (n_build_fail or n_factor_fail):
+            logger.warning("[minagg] pool task 空产出 date=%s label=%s codes=%d "
+                           "构建失败=%d 策略异常批=%d", date, label, len(codes),
+                           n_build_fail, n_factor_fail)
         return rows
     finally:
         _restore_env()
@@ -441,10 +476,11 @@ def _minagg_daily_pool_task(args):
     """引擎 pool worker 任务(收盘全天档): 历史模式 [''], 每码 241 行。
 
     历史模式契约: daily_basic 只允许当日身份列(ID_QI/TS/SECURITY_ID),
-    全列会触发 DAILY_TOTAL_MISMATCH —— 这里从引擎 _market_df 里切出当日
-    身份帧。worker 内再按 MINAGG_BATCH_STOCKS 分小批调用(内存受控)。
+    全列会触发 DAILY_TOTAL_MISMATCH。身份帧由父进程算好经 args 传入
+    (不读 NE._market_df fork 快照, 同 _minagg_pool_task 的 2026-12-17 教训)。
+    worker 内再按 MINAGG_BATCH_STOCKS 分小批调用(内存受控)。
     """
-    codes, date, files, strategy_path, feature_env = args
+    codes, date, ident_day, files, strategy_path, feature_env = args
     _saved_env = {k: os.environ.get(k) for k in (feature_env or {})}
     for key, val in (feature_env or {}).items():
         os.environ.setdefault(key, val)
@@ -457,17 +493,16 @@ def _minagg_daily_pool_task(args):
                 os.environ[k] = v
 
     try:
+        if ident_day is None or ident_day.empty:
+            logger.error("[minagg-daily] pool task 收到空身份帧 date=%s "
+                         "(父进程 ident 合成失败?)", date)
+            return []
+        # 同 _minagg_pool_task: 自设时间基址, 不依赖老任务副作用
         import quant_platform.live_engine.native_engine as NE
-        market = NE._market_df
-        if market is None or market.empty:
-            return []
-        # 收盘全天档(15:25)时 T-0 daily_basic 也未产出(MySQL ~15:07 才写) → 同样合成
-        ident_day = _market_ident_for_day(market, date)
-        if ident_day.empty:
-            return []
+        NE._base_ns = pd.Timestamp(date).value
         ident = {c: g[["ID_QI", "TS", "SECURITY_ID"]].reset_index(drop=True)
                  for c, g in ident_day.groupby("_ID_QI_PAD", sort=False)}
-        factor_fn, factor_info = NE._get_worker_strategy(strategy_path, None)
+        factor_fn, factor_info = _worker_strategy(strategy_path)
         own_files = {k: v for k, v in (files or {}).items() if k[0] in set(codes)}
         batch_n = max(1, _env_int("MINAGG_BATCH_STOCKS", 48))
         rows: List[dict] = []
@@ -640,7 +675,7 @@ def run_minagg_clock(engine, td: str, label: str) -> None:
     if pool_workers > 0 and pool is not None and source != "oss":
         n_shards = max(1, min(pool_workers, len(codes)))
         shards = [codes[i::n_shards] for i in range(n_shards)]
-        tasks = [(shard, td, label, files, strategy_path_env(), _feature_env_defaults())
+        tasks = [(shard, td, label, ident_day, files, strategy_path_env(), _feature_env_defaults())
                  for shard in shards if shard]
         with (lock if lock is not None else nullcontext()):
             done_tasks = 0
@@ -795,6 +830,14 @@ def run_minagg_daily(engine) -> None:
         _alert("[minagg-daily] 无票可算", f"{td}: shm 扫描/池过滤后为空")
         return
 
+    # 身份帧在父进程算好传给 worker(fork 快照不可靠, 见 _minagg_pool_task 注释)
+    market = getattr(engine, "_market_df", None)
+    ident_day = _market_ident_for_day(market, td) if market is not None else pd.DataFrame()
+    if ident_day.empty:
+        _alert("[minagg-daily] 身份帧为空", f"{td}: 无法从 _market_df 合成当日身份行")
+        logger.error("[minagg-daily] ident frame empty for %s", td)
+        return
+
     pool_workers = _env_int("MINAGG_POOL_WORKERS", -1)
     if pool_workers < 0:
         pool_workers = int(getattr(engine, "n_workers", 0) or 8)
@@ -804,7 +847,7 @@ def run_minagg_daily(engine) -> None:
     if pool is not None and pool_workers > 0:
         n_shards = max(1, min(pool_workers, len(codes)))
         shards = [codes[i::n_shards] for i in range(n_shards)]
-        tasks = [(shard, td, files, strategy_path_env(), _feature_env_defaults())
+        tasks = [(shard, td, ident_day, files, strategy_path_env(), _feature_env_defaults())
                  for shard in shards if shard]
         with (lock if lock is not None else nullcontext()):
             done_tasks = 0
