@@ -226,6 +226,36 @@ def _universe(td: str) -> Optional[pd.DataFrame]:
     return None
 
 
+def _fallback_close_prices(td: str) -> "pd.Series":
+    """实时快照完全为空时的 T-1(最新可得日)收盘价兜底(干净 6 位码, 正 close)。
+
+    8d0a5f0 轮验证即走此路径(测试节点无行情); 会话版重写时一度丢失,
+    2026-12-17 夜验踩中包内 require("eileen quotes unavailable") 后补回。
+    生产主路径仍是引擎实时快照, 快照非空时本函数不会被调用。缓存当日。"""
+    if _STATE.get("pxfb_day") == td and _STATE.get("pxfb") is not None:
+        return _STATE["pxfb"]
+    import io
+
+    day_ts = pd.Timestamp(f"{td[:4]}-{td[4:6]}-{td[6:]}", tz=TZ)
+    for _ in range(10):
+        prev = (day_ts - pd.Timedelta(days=1)).strftime("%Y%m%d")
+        key = f"{prev[:4]}/{prev[:6]}/{prev}/{prev}_daily_basic_data.parquet"
+        try:
+            buf = _dat_bucket().get_object(key).read()
+        except Exception:
+            day_ts -= pd.Timedelta(days=1)
+            continue
+        df = pd.read_parquet(io.BytesIO(buf), columns=["ID_QI", "close"])
+        s = pd.Series({str(c).split(".")[0].zfill(6): float(v)
+                       for c, v in zip(df["ID_QI"], df["close"])
+                       if pd.notna(v) and float(v) > 0})
+        if len(s):
+            _STATE["pxfb"], _STATE["pxfb_day"] = s, td
+            return s
+        break
+    return pd.Series(dtype="float64")
+
+
 def _work_dir(engine) -> Path:
     base = _env("EILEEN_SHADOW_WORK_DIR",
                 str(Path(str(getattr(engine, "output_path", "/data/factors"))) / "eileen-shadow"))
@@ -384,7 +414,11 @@ def run_eileen_shadow_tick(engine) -> None:
             _STATE.setdefault("done_all", set()).add(label)
             return
         px = _px_series(engine._snapshot_latest_prices() or {})
-        px_src = "实时快照" if len(px) else "空(无行情)"
+        if len(px):
+            px_src = "实时快照"
+        else:
+            px = _fallback_close_prices(td)
+            px_src = "T-1收盘兜底" if len(px) else "空(无行情)"
         limits = getattr(engine, "_daily_limit_prices", None) or {}
         accts = _STATE.setdefault("accts", {})
         for p in PRODUCTS:

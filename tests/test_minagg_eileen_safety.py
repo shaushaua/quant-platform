@@ -442,6 +442,73 @@ def test_shadow_tick_runs_slot_and_marks_done(shadow, tmp_path):
     assert summary.is_file()
 
 
+def test_shadow_tick_px_falls_back_to_prior_close(shadow, tmp_path):
+    # 实时快照完全为空(测试节点无 feeder / 行情闪断) → T-1 收盘价兜底,
+    # 包内 require("eileen quotes unavailable") 不再饿死(2026-12-17 夜验踩中)
+    import json
+
+    import pandas as pd
+
+    svc = mock.MagicMock()
+    svc.status = ("20261218", "ready")
+    tb = pd.DataFrame({"code": ["600000"], "position": [0.5],
+                       "target_volume": [1000], "buy_volume": [1000], "sell_volume": [0]})
+    tb.attrs["audit"] = {}
+    captured = {}
+
+    def _cap(clock, uni, contexts, **kw):
+        captured.update({p: dict(ctx.meta["latest_prices"]) for p, ctx in contexts.items()})
+        return {"000985": tb, "932000": tb.copy()}
+
+    svc.run_slot.side_effect = _cap
+    eng = _mk_engine("20261218")
+    eng.output_path = str(tmp_path)
+    eng._snapshot_latest_prices = lambda: {}          # 无行情
+    eng._daily_limit_prices = {}
+    with mock.patch.object(shadow, "_ensure_service", return_value=(svc, mock.MagicMock())), \
+            mock.patch.object(shadow, "_universe", return_value=pd.DataFrame({"code": ["600000"]})), \
+            mock.patch.object(shadow, "_fallback_close_prices",
+                              return_value=pd.Series({"600000": 9.5, "000001": 11.0})), \
+            mock.patch.object(shadow, "_alert"), \
+            mock.patch.object(shadow, "_upload_shadow_oss"), \
+            mock.patch.object(shadow, "datetime", _FakeDT(datetime(2026, 12, 18, 9, 33, 30))), \
+            mock.patch.dict(os.environ, _session_env(
+                EILEEN_SHADOW_WORK_DIR=str(tmp_path / "eileen-shadow")), clear=False):
+        shadow.run_eileen_shadow_tick(eng)
+    assert "093000" in shadow._STATE["done_all"]
+    assert captured["000985"] == {"600000": 9.5, "000001": 11.0}   # 兜底价进了 context
+    summary = json.loads((tmp_path / "eileen-shadow" / "products" / "20261218_093000" /
+                          "shadow_summary.json").read_text())
+    assert summary["price_src"] == "T-1收盘兜底" and summary["prices"] == 2
+
+
+def test_fallback_close_prices_reads_prior_daily_basic(shadow):
+    # T-1 daily_basic 收盘价 → 干净 6 位码, 剔除空/零, 当日缓存
+    import io as _io
+
+    import pandas as pd
+
+    buf = _io.BytesIO()
+    pd.DataFrame({"ID_QI": ["600000.XSHG", "1.XSHE", "300750.XSHE"],
+                  "close": [10.0, 0.0, 333.0]}).to_parquet(buf)
+    bucket = mock.MagicMock()
+    bucket.get_object.return_value.read.return_value = buf.getvalue()
+    shadow._STATE.pop("pxfb", None)
+    shadow._STATE.pop("pxfb_day", None)
+    try:
+        with mock.patch.object(shadow, "_dat_bucket", return_value=bucket):
+            s = shadow._fallback_close_prices("20261218")
+        assert s.to_dict() == {"600000": 10.0, "300750": 333.0}
+        key = bucket.get_object.call_args[0][0]
+        assert key.endswith("20261217/20261217_daily_basic_data.parquet")   # T-1
+        with mock.patch.object(shadow, "_dat_bucket", return_value=bucket) as mb:
+            shadow._fallback_close_prices("20261218")
+            assert not mb.called                                           # 命中当日缓存
+    finally:
+        shadow._STATE.pop("pxfb", None)
+        shadow._STATE.pop("pxfb_day", None)
+
+
 def test_shadow_service_not_ready_skips_with_alert(shadow, tmp_path):
     svc = mock.MagicMock()
     svc.status = ("20261218", "failed")
