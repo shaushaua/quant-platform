@@ -501,11 +501,17 @@ def test_shadow_day_rollover_clears_stale_done(shadow, tmp_path):
 
 def test_v1_adapter_renames_suffix_and_adds_datetime(shadow):
     # 会话包默认 V1 前缀在我们 OSS 不存在; 适配器把 daily-feature 宽表
-    # (F_*_150000) 转成包期望的分片形态(裸 F_ 列 + datetime=当日 15:00)
+    # (股票列 code, 值带 XSHE/XSHG 后缀 + F_*_150000 + 若干无关杂列)
+    # 转成包期望的分片形态(裸 F_ 列 + datetime=当日 15:00)。
+    # 2026-12-17 会话二验实锤: 真实宽表股票列叫 code 而非 ID_QI,
+    # 按列名直读 pyarrow 直接 ArrowInvalid(单测合成数据必须按真 schema 造)。
     import pandas as pd
 
     cfg_f = ["F_aaa", "F_bbb"]
-    fake = pd.DataFrame({"ID_QI": ["600000.XSHG", "000001.XSHE"],
+    fake = pd.DataFrame({"code": ["600000.XSHG", "000001.XSHE"],
+                         "date": ["2026-12-16"] * 2,
+                         "TS_RECORDED_150000": ["2026-12-16 15:00:01"] * 2,
+                         "data_latency_ms": [3, 5],
                          "F_aaa_150000": [1.0, 2.0], "F_bbb_150000": [3.0, 4.0]})
     base = mock.MagicMock()
     base.table.return_value = fake
@@ -513,12 +519,36 @@ def test_v1_adapter_renames_suffix_and_adds_datetime(shadow):
     assert len(got) == 1
     df = got[0]
     assert list(df.columns) == ["ID_QI", "F_aaa", "F_bbb", "datetime"]
+    # 后缀不在此剥 —— 包 v1_snapshot 自带 normalize_code
+    assert df["ID_QI"].tolist() == ["600000.XSHG", "000001.XSHE"]
     assert df["datetime"].iloc[0] == pd.Timestamp("2026-12-16 15:00:00")
     base.table.assert_called_once()
     args = base.table.call_args[0]
     assert args[1].endswith("2026/202612/20261216/daily-feature/daily.parquet")
-    assert args[2] == ["ID_QI", "F_aaa_150000", "F_bbb_150000"]
+    assert args[2] is None  # 全列读回后自选股票列(code/ID_QI 双兼容)
+    # 旧命名 ID_QI 的宽表仍兼容
+    base.table.reset_mock()
+    base.table.return_value = pd.DataFrame({"ID_QI": ["600000.XSHG"],
+                                            "F_aaa_150000": [1.0],
+                                            "F_bbb_150000": [3.0]})
+    df2 = list(shadow._V1Adapter(base).factors("20261216", "v1", fcols=cfg_f))[0]
+    assert list(df2.columns) == ["ID_QI", "F_aaa", "F_bbb", "datetime"]
+    # 两个候选列名都没有 → 明确报错
+    base.table.return_value = pd.DataFrame({"F_aaa_150000": [1.0], "F_bbb_150000": [3.0]})
+    with pytest.raises(ValueError, match="无 ID_QI/code"):
+        list(shadow._V1Adapter(base).factors("20261216", "v1", fcols=cfg_f))
     # v2 透传给 base
     with mock.patch.object(base, "factors", return_value=iter(["x"])) as mf:
         assert list(shadow._V1Adapter(base).factors("20261216", "v2")) == ["x"]
         mf.assert_called_once_with("20261216", "v2")
+
+
+def test_minagg_stream_stamps_naive_local():
+    # 流式生产器与 eileen_shadow 同用 naive 本地时间(生产 pod 本地=北京)。
+    # 写死 Asia/Shanghai 会让 TZ 模拟的验证 pod 把"现在"判到盘后 →
+    # 误退出"已过 150100"(2026-12-17 验证 pod 实锤)。
+    from quant_platform.live_engine import minagg_stream as ms
+
+    s = ms._stamp("20261217", "093100")
+    assert s.tz is None and str(s) == "2026-12-17 09:31:00"
+    assert ms._now().tz is None

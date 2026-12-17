@@ -234,7 +234,8 @@ def _work_dir(engine) -> Path:
 
 class _V1Adapter:
     """V1 历史源适配: 我们发布的 live-factors/{y}/{ym}/{d}/daily-feature/daily.parquet
-    (F_*_150000 后缀宽表, 无 datetime 列) → 包 PlatformOSS.factors 期望的分片形态。
+    (股票列 code + F_*_150000 后缀宽表, 无 datetime 列) → 包 PlatformOSS.factors
+    期望的分片形态。
     包默认前缀 protected-eillen-intraday-strategy 在我们 OSS 不存在(2026-12-17
     会话首验踩中 "missing or duplicate files"); v2 前缀 eileen_min_agg_batch2
     与交易员离线批一致无需适配。daily/composition 直接透传。"""
@@ -255,12 +256,18 @@ class _V1Adapter:
         if fcols is None:
             from ..inference.eileen import INPUT_CONFIG
             fcols = [c for c in INPUT_CONFIG["v1"] if c.startswith("F_")]
-        raw = ["ID_QI"] + [f"{c}_150000" for c in fcols]
+        # 全列读回后自选: 真实宽表股票列叫 code(002050.XSHE 形态; 2026-12-17
+        # 会话二验踩中 FieldRef.Name(ID_QI) ArrowInvalid), 旧命名 ID_QI 兼容。
+        # code 值带 XSHE/XSHG 后缀无需处理 —— 包 v1_snapshot 自带 normalize_code。
         df = self.base.table(
             self.base.api.OSS_RESULT_BUCKET,
             f"live-factors/{day[:4]}/{day[:6]}/{day}/daily-feature/daily.parquet",
-            raw)
-        df = df.rename(columns={f"{c}_150000": c for c in fcols})
+            None)
+        idc = "ID_QI" if "ID_QI" in df.columns else "code"
+        if idc not in df.columns:
+            raise ValueError(f"eileen v1 适配: {day} daily-feature 无 ID_QI/code 股票列")
+        df = df[[idc] + [f"{c}_150000" for c in fcols]].rename(
+            columns={idc: "ID_QI", **{f"{c}_150000": c for c in fcols}})
         df["datetime"] = pd.Timestamp(f"{day[:4]}-{day[4:6]}-{day[6:]} 15:00:00")
         yield df
 
