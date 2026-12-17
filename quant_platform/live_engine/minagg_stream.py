@@ -32,7 +32,10 @@ import pandas as pd
 
 logger = logging.getLogger("quant_platform.live_engine.minagg_stream")
 
-TZ = "Asia/Shanghai"
+# naive 本地时间(生产 pod TZ=Asia/Shanghai, 本地=北京): 与 eileen_shadow 的
+# datetime.now() 同口径。写死 Asia/Shanghai 会让 TZ 模拟的验证 pod 里"现在"
+# 落在盘后 → 误判"已过 150100"直接退出(2026-12-17 验证 pod 实锤)。
+TZ = None
 # eileen 2026-12-17 包的盘中档位与其数据截止(snapshot_clocks): 窗口右端点
 SNAP_STOPS = ("094500", "103000", "113000", "133000", "145000")
 BUNDLE_DEFAULT = "/app/strategy/minagg_stream"
