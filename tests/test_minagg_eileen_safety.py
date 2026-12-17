@@ -552,6 +552,33 @@ def test_shadow_tick_empty_limits_fall_back(shadow, tmp_path):
     assert captured["000985"] == {"600000": (11.0, 9.0)}
 
 
+def test_scan_pool_files_rekeys_exchange_suffix():
+    # shm 文件名后缀 _XSHG/_XSHE, 股票池/生产器分桶/冻结快照全按 .SH/.SZ 键。
+    # 2026-12-17 夜归档回放实锤: 不归一则池交集恒空 → 启动即"无票可产"。
+    # 非沪深后缀(北交所)静默跳过。
+    import sys
+    import types
+
+    from quant_platform.live_engine import minagg_stream as ms
+
+    fake = types.ModuleType("minute_store")
+
+    def symbol(c):
+        c = str(c)
+        if c.endswith((".XSHG", ".XSHE")):
+            return c.replace(".XSHG", ".SH").replace(".XSHE", ".SZ")
+        raise ValueError(c)
+
+    fake.symbol = symbol
+    with mock.patch.dict(sys.modules, {"minute_store": fake}), \
+            mock.patch("quant_platform.data.native_shm_reader.scan_shm_dir",
+                       return_value={("600000.XSHG", 1): "/a",
+                                     ("000001.XSHE", 1): ["/b0", "/b1"],
+                                     ("430047.BJSE", 1): "/c"}):
+        got = ms._scan_pool_files("/any")
+    assert got == {("600000.SH", 1): "/a", ("000001.SZ", 1): ["/b0", "/b1"]}
+
+
 def test_shadow_service_not_ready_skips_with_alert(shadow, tmp_path):
     svc = mock.MagicMock()
     svc.status = ("20261218", "failed")

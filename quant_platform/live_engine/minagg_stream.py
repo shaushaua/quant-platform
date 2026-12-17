@@ -136,6 +136,24 @@ def _boundary_counts(paths, wanted) -> Dict:
     return counts
 
 
+def _scan_pool_files(shm_dir: str) -> Dict:
+    """scan_shm_dir + symbol 归一: shm 文件名后缀是 _XSHG/_XSHE, 而股票池/
+    生产器分桶/冻结快照/store.codes 全按 .SH/.SZ 键。2026-12-17 夜用当日
+    归档回放实锤: 不转换则池交集恒为空 → 启动即"无票可产"退出, v2 链路全灭。
+    非沪深后缀(如北交所)静默跳过 —— 生产器分桶本就不支持。"""
+    from minute_store import symbol
+
+    from quant_platform.data.native_shm_reader import scan_shm_dir
+
+    out: Dict = {}
+    for (c, k), v in scan_shm_dir(shm_dir).items():
+        try:
+            out[(symbol(c), k)] = v
+        except ValueError:
+            continue
+    return out
+
+
 def _publish_v2_window(store, labels, live_root: Path, day: str, start: str, stop: str) -> None:
     """[start, stop) 窗口 → eileen v2 增量 parquet(列投影 + 原子重命名)。"""
     import pyarrow.parquet as pq
@@ -208,7 +226,7 @@ def main() -> int:
 
     _setup_bundle()
     from minute_store import LABELS, MinuteStore  # noqa: E402  (bundle 目录)
-    from quant_platform.data.native_shm_reader import KIND_DEAL, KIND_ORDER, KIND_TICK, scan_shm_dir
+    from quant_platform.data.native_shm_reader import KIND_DEAL, KIND_ORDER, KIND_TICK
 
     pool, pool_day = _pool_codes(day)
     logger.info("[minagg-stream] %s 启动: 池 %d 只(基于 %s daily_basic), workers=%d",
@@ -229,7 +247,7 @@ def main() -> int:
         if wait <= 0:
             break
         time.sleep(min(wait, 5.0))
-    files = scan_shm_dir(shm_dir)
+    files = _scan_pool_files(shm_dir)
     have = {c for (c, k) in files if k == KIND_TICK}
     wanted_kinds = (KIND_TICK, KIND_ORDER, KIND_DEAL)
     codes = [c for c in pool if c in have and
@@ -261,7 +279,7 @@ def main() -> int:
                     break
                 time.sleep(min(wait, 2.0))
             t0 = time.monotonic()
-            files = scan_shm_dir(shm_dir)
+            files = _scan_pool_files(shm_dir)
             counts = _boundary_counts(files, set(store.codes))
             from freeze import record_frozen
 
