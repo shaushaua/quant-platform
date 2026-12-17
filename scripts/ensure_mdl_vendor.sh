@@ -96,8 +96,12 @@ if [ "${actual_sha}" != "${STREAM_SHA256SUMS_SHA}" ]; then
   exit 1
 fi
 
-# SHA256SUMS 行格式: <sha256>  <相对路径>(含子目录, 如 oss_minute_fields/xxx.so)
+# SHA256SUMS 行格式: <sha256>  <相对路径>(可能带 ./ 前缀, 含子目录如 oss_minute_fields/xxx.so)
 grep -v 'SHA256SUMS.txt' vendor/strategy/minagg_stream_v2/SHA256SUMS.txt | awk '{print $2}' | while read -r f; do
+  f="${f#./}"                      # "./README_DEV.md" → "README_DEV.md"(OSS key 无 ./ 段)
+  case "${f}" in
+    ""|../*|*/../*) echo "[vendor] 非法路径 ${f}" >&2; exit 1 ;;
+  esac
   download_artifact \
     "vendor/strategy/minagg_stream_v2/${f}" \
     "${STREAM_HTTP_DIR}/${f}" \
