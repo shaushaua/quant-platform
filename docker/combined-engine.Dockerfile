@@ -74,9 +74,17 @@ RUN chmod +x /app/entrypoint.sh
 RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ \
         "lightgbm>=4.0,<5" "cvxpy>=1.4,<2" \
         "joblib>=1.3,<2" "cloudpickle>=2.2,<4" "scikit-learn>=1.3,<2" "paramiko>=3.0,<4" \
-        "polars>=1.0,<2" "scipy>=1.10" && \
-    pip install --no-cache-dir --no-deps -i https://mirrors.aliyun.com/pypi/simple/ \
-        "xgboost>=1.7,<3"
+        "polars>=1.0,<2" "scipy>=1.10"
+
+# xgboost 223MB 大轮子: 阿里云 pypi 是公网 CDN, 慢速涓流在非 TTY 下无进度条
+# 看着像卡死(2026-12-17 两次实锤), pip 单连接断了就得整包重来。改 curl 断点
+# 续传(-C -)+重试后本地安装; 版本与 sha 钉死(取自阿里云索引自带的哈希)。
+RUN curl -fL --retry 5 --retry-delay 3 --connect-timeout 15 \
+        --speed-time 30 --speed-limit 10240 -C - -o /tmp/xgboost.whl \
+        "https://mirrors.aliyun.com/pypi/packages/e4/3c/e3a93bfa7e8693c825df5ec02a40f7ff5f0950e02198b1e85da9315a8d47/xgboost-2.1.4-py3-none-manylinux_2_28_x86_64.whl" && \
+    echo "8df6da72963969ab2bf49a520c3e147b1e15cbeddd3aa0e3e039b3532c739339  /tmp/xgboost.whl" | sha256sum -c && \
+    pip install --no-cache-dir --no-deps /tmp/xgboost.whl && \
+    rm -f /tmp/xgboost.whl
 
 # eileen 推理包(2026-12-16 eileen_dev_linux_cp311 的 .so)依赖: torch + polars-ols。
 # torch 必须 CPU 版: +cpu 后缀的 wheel 不在 pypi/阿里云镜像(pypi 的 torch 完整版
