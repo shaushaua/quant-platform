@@ -364,9 +364,12 @@ def run_eileen_shadow_tick(engine) -> None:
     try:
         status_day, phase = svc.status
         if (status_day, phase) != (td, "ready"):
-            _alert("[eileen-shadow] 会话未就绪",
-                   f"{td} {label}: status=({status_day},{phase}) —— 盘前准备失败或未完成, 本档放弃")
-            _STATE.setdefault("done_all", set()).add(label)
+            # 不标记 done: preparing 中就等下一分钟 tick 重试(准备偶发超时不应
+            # 永久跳档); failed 会由 _maybe_retry 每 5 分钟重试。告警 10 分钟限频。
+            if time.time() - _STATE.get("not_ready_alert_at", 0.0) > 600:
+                _STATE["not_ready_alert_at"] = time.time()
+                _alert("[eileen-shadow] 会话未就绪",
+                       f"{td} {label}: status=({status_day},{phase}) —— 档位顺延等准备完成")
             return
         uni = _universe(td)
         if uni is None or uni.empty:

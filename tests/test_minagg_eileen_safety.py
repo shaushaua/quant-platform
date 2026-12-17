@@ -454,7 +454,8 @@ def test_shadow_service_not_ready_skips_with_alert(shadow, tmp_path):
             mock.patch.dict(os.environ, _session_env(), clear=False):
         shadow.run_eileen_shadow_tick(eng)
     assert not svc.run_slot.called
-    assert "093000" in shadow._STATE["done_all"]
+    # 未就绪不跳档(preparing 中等下一 tick 重试), 告警已发
+    assert "093000" not in shadow._STATE.get("done_all", set())
     assert any("会话未就绪" in t for t in alerts)
 
 
