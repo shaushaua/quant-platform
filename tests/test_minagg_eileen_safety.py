@@ -511,6 +511,8 @@ def test_fallback_close_prices_reads_prior_daily_basic(shadow):
 
 def test_fallback_limits_boards_and_format(shadow):
     # T-1 收盘合成涨跌停: 引擎格式 {code: (high, low)}; 68/30 板 ±20% 其余 ±10%
+    import pandas as pd
+
     with mock.patch.object(shadow, "_fallback_close_prices",
                            return_value=pd.Series({"600000": 10.0, "688001": 50.0, "300750": 100.0})):
         lim = shadow._fallback_limits("20261218")
