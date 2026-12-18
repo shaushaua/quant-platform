@@ -108,9 +108,12 @@ def _pool_codes(day: str):
         codes6 = sorted({str(c).split(".")[0].zfill(6) for c in df["ID_QI"]})
         out = []
         for c in codes6:
-            if c[:2] in ("60", "68", "90"):
+            # 只取沪深 A 股: B 股(沪 900/深 200)外币报价 RC2 转换层报
+            # NONINTEGRAL(2026-12-18 全池实锤 900901/900902), 且不在
+            # 000985/932000 宇宙内, 纯属池过滤遗漏。
+            if c[:2] in ("60", "68"):
                 out.append(c + ".SH")
-            elif c[:2] in ("00", "30", "20"):
+            elif c[:2] in ("00", "30"):
                 out.append(c + ".SZ")
         return out, prev
     raise RuntimeError(f"{day}: 10 天内找不到 daily_basic(池无法确定)")
