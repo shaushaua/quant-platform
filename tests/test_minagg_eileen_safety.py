@@ -620,6 +620,8 @@ def test_boundary_snapshot_rescans_until_complete():
         files, counts = ms._boundary_snapshot("/any", {"600000.SH"})
     assert files == complete and counts == {"cnt": 1}
     assert sl.call_count == 2 and bc.called
+    # counts 键必须是 (code,kind) 元组集(2026-12-18 双实锤: 传裸代码集 → counts 恒空)
+    assert bc.call_args[0][1] == set(k)
 
 
 def test_shadow_service_not_ready_skips_with_alert(shadow, tmp_path):

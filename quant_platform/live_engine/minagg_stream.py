@@ -170,7 +170,10 @@ def _boundary_snapshot(shm_dir: str, wanted_codes) -> tuple:
             break
         time.sleep(0.05)
         files = _scan_pool_files(shm_dir)
-    return files, _boundary_counts(files, wanted_codes)
+    # counts 键必须是 (code,kind) 元组 —— 2026-12-18 双实锤(09:31 生产 + pod 内
+    # 实时路径): 传裸代码字符串集合给 _boundary_counts, `key not in wanted` 永假,
+    # counts 恒空 → freeze 秒 KeyError。补跑路径(推导计数, 元组键)15/15 全绿对照。
+    return files, _boundary_counts(files, wanted)
 
 
 def _publish_v2_window(store, labels, live_root: Path, day: str, start: str, stop: str) -> None:
