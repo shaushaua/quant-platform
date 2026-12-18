@@ -154,7 +154,7 @@ def _boundary_counts(paths, wanted) -> Dict:
         for p in parts:
             with open(p, "rb") as f:
                 head = os.pread(f.fileno(), SHM_HEADER_SIZE, 0)
-            ns.append(_committed_rows(f, NativeShmHeader(head)))
+                ns.append(_committed_rows(f, NativeShmHeader(head)))
         counts[key] = ns
     return counts
 
