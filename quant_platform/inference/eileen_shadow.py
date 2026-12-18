@@ -190,8 +190,8 @@ def _calendar_for(day: str):
         days = sorted(set(days))
         if len([d for d in days if d <= day]) >= need:
             break
-        month -= pd.Timedelta(days=32)
-        month = month.replace(day=1)
+        # 回退到上月 1 号(原 -=32天+replace 会隔月跳: 12月→10月, 靠轮数硬凑)
+        month = (month - pd.Timedelta(days=1)).replace(day=1)
     days = [d for d in days if d <= day]
     if days and day not in days:
         gap = (pd.Timestamp(day) - pd.Timestamp(days[-1])).days
