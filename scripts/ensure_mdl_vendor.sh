@@ -90,10 +90,23 @@ download_artifact \
   "${STREAM_OSS_DIR}/SHA256SUMS.txt" \
   "STREAM_SHA256SUMS"
 
+# 工作树缓存是旧版清单时(RC 升级, download_artifact 按存在即跳过不会重拉):
+# 清空整个目录重拉 —— RC 间文件集不同, 禁止混目录(包 README 要求)。
 actual_sha="$(sha256sum vendor/strategy/minagg_stream_v2/SHA256SUMS.txt | awk '{print $1}')"
 if [ "${actual_sha}" != "${STREAM_SHA256SUMS_SHA}" ]; then
-  echo "[vendor] SHA256SUMS.txt sha mismatch: ${actual_sha} != ${STREAM_SHA256SUMS_SHA}" >&2
-  exit 1
+  echo "[vendor] SHA256SUMS sha 变更(RC 升级): ${actual_sha} -> 清缓存重拉"
+  rm -rf vendor/strategy/minagg_stream_v2
+  mkdir -p vendor/strategy/minagg_stream_v2
+  download_artifact \
+    vendor/strategy/minagg_stream_v2/SHA256SUMS.txt \
+    "${STREAM_HTTP_DIR}/SHA256SUMS.txt" \
+    "${STREAM_OSS_DIR}/SHA256SUMS.txt" \
+    "STREAM_SHA256SUMS"
+  actual_sha="$(sha256sum vendor/strategy/minagg_stream_v2/SHA256SUMS.txt | awk '{print $1}')"
+  if [ "${actual_sha}" != "${STREAM_SHA256SUMS_SHA}" ]; then
+    echo "[vendor] SHA256SUMS.txt sha mismatch after refresh: ${actual_sha} != ${STREAM_SHA256SUMS_SHA}" >&2
+    exit 1
+  fi
 fi
 
 # SHA256SUMS 行格式: <sha256>  <相对路径>(可能带 ./ 前缀, 含子目录如 oss_minute_fields/xxx.so)
