@@ -116,10 +116,33 @@ def _pool_codes(day: str):
     raise RuntimeError(f"{day}: 10 天内找不到 daily_basic(池无法确定)")
 
 
+def _committed_rows(f, h) -> int:
+    """剥掉"行数已计但数据未落地"的尾部行(2026-12-18 竞态实锤: 增量行 Time 读 0)。
+
+    采集器先加 row_count 后写数据 —— 只读最后一行 Time(8B pread), 为 0 即未
+    可见, 最多剥 8 行。只少不多: 被剥行下个标签自然补上(晚馈旧行按自身 Time
+    分桶正确, 补跑路径 15/15 已证), 恰是 freeze 契约的"已提交行数"语义。
+    根治待采集器侧改数据先于计数(另立 C++ 修复)。"""
+    import struct
+
+    from quant_platform.data.native_shm_reader import SHM_HEADER_SIZE
+
+    n = h.row_count
+    for _ in range(8):
+        if n <= 0:
+            break
+        raw = os.pread(f.fileno(), 8, SHM_HEADER_SIZE + (n - 1) * h.n_cols * 8)
+        if len(raw) < 8 or struct.unpack("<d", raw)[0] != 0.0:
+            break
+        n -= 1
+    return n
+
+
 def _boundary_counts(paths, wanted) -> Dict:
     """+481ms 边界即时读各 shm 文件已提交行数(record_frozen 的 counts 入参)。
 
-    只读 64 字节头, 15k 文件一次 <1s; record_frozen 内部还会复核头一致性。"""
+    只读 64 字节头(+尾部未落地行 8B 复核), 15k 文件一次 <1s;
+    record_frozen 内部还会复核头一致性。"""
     from quant_platform.data.native_shm_reader import NativeShmHeader, SHM_HEADER_SIZE
 
     counts: Dict[tuple, list] = {}
@@ -131,7 +154,7 @@ def _boundary_counts(paths, wanted) -> Dict:
         for p in parts:
             with open(p, "rb") as f:
                 head = os.pread(f.fileno(), SHM_HEADER_SIZE, 0)
-            ns.append(NativeShmHeader(head).row_count)
+            ns.append(_committed_rows(f, NativeShmHeader(head)))
         counts[key] = ns
     return counts
 

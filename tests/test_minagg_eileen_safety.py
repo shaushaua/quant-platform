@@ -624,6 +624,24 @@ def test_boundary_snapshot_rescans_until_complete():
     assert bc.call_args[0][1] == set(k)
 
 
+def test_committed_rows_trims_unwritten_tail(tmp_path):
+    # 采集器先计数后写数据 → 尾部 Time=0 行剥掉(2026-12-18 竞态实锤:
+    # LATE_OR_INVALID_EVENT_REBUILD_REQUIRED 的真根因); 只剥不增
+    import struct
+    from types import SimpleNamespace
+
+    from quant_platform.data.native_shm_reader import SHM_HEADER_SIZE
+    from quant_platform.live_engine import minagg_stream as ms
+
+    f = tmp_path / "x.shm"
+    rows = [[36000.0, 1.0, 2.0, 3.0], [36001.0, 1.0, 2.0, 3.0], [0.0] * 4, [0.0] * 4]
+    f.write_bytes(b"\0" * SHM_HEADER_SIZE + b"".join(struct.pack("<4d", *r) for r in rows))
+    with open(f, "rb") as fh:
+        assert ms._committed_rows(fh, SimpleNamespace(row_count=4, n_cols=4)) == 2
+        assert ms._committed_rows(fh, SimpleNamespace(row_count=2, n_cols=4)) == 2
+        assert ms._committed_rows(fh, SimpleNamespace(row_count=0, n_cols=4)) == 0
+
+
 def test_shadow_service_not_ready_skips_with_alert(shadow, tmp_path):
     svc = mock.MagicMock()
     svc.status = ("20261218", "failed")
