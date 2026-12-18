@@ -291,8 +291,8 @@ def main() -> int:
         return 0
     first = due[0]
 
-    # 等到首分钟边界并按当时实际存在的 shm 文件裁池(全天缺文件的有 MISSING_PART 风险)
-    target = _stamp(day, first) + pd.Timedelta(milliseconds=500)
+    # 等到首分钟边界(+481ms, RC2 契约: counts 冻结时刻=可见性严格上界)并裁池
+    target = _stamp(day, first) + pd.Timedelta(milliseconds=481)
     while True:
         wait = (target - _now()).total_seconds()
         if wait <= 0:
@@ -323,7 +323,7 @@ def main() -> int:
             if _paused():
                 logger.info("[minagg-stream] 暂停开关生效, 跳过 %s", label)
                 continue
-            boundary = _stamp(day, label) + pd.Timedelta(milliseconds=500)
+            boundary = _stamp(day, label) + pd.Timedelta(milliseconds=481)
             while True:
                 wait = (boundary - _now()).total_seconds()
                 if wait <= 0:
