@@ -579,6 +579,33 @@ def test_scan_pool_files_rekeys_exchange_suffix():
     assert got == {("600000.SH", 1): "/a", ("000001.SZ", 1): ["/b0", "/b1"]}
 
 
+def test_calendar_for_appends_today_before_daily_basic_upload(shadow):
+    # 盘前当日 daily_basic 未传(15:30 才有) → 追加当日。2026-12-18 生产实锤:
+    # 会话版重写丢失此逻辑, 09:00 prepare 秒挂 "calendar 不足: 含当日=False"。
+    import types
+
+    import pandas as pd
+
+    fake_days = list(pd.bdate_range(end="2026-12-17", periods=320).strftime("%Y%m%d"))
+
+    def fake_iter(bucket, prefix):
+        ym = prefix.rstrip("/").rsplit("/", 1)[-1]
+        for d in fake_days:
+            if d[:6] == ym:
+                yield types.SimpleNamespace(key=f"{d[:4]}/{ym}/{d}/{d}_daily_basic_data.parquet")
+
+    with mock.patch.object(shadow, "_dat_bucket"), \
+            mock.patch.object(shadow, "oss2_iter", side_effect=fake_iter):
+        got = shadow._calendar_for("20261218")
+    assert got[-1] == "20261218" and got[-2] == "20261217" and len(got) == 318
+
+    # 与最近数据日间隔 >15 天(非交易日/日历服务缺数据)不盲补, 仍报错
+    with mock.patch.object(shadow, "_dat_bucket"), \
+            mock.patch.object(shadow, "oss2_iter", side_effect=fake_iter):
+        with pytest.raises(RuntimeError, match="calendar 不足"):
+            shadow._calendar_for("20270115")
+
+
 def test_shadow_service_not_ready_skips_with_alert(shadow, tmp_path):
     svc = mock.MagicMock()
     svc.status = ("20261218", "failed")

@@ -171,7 +171,12 @@ def _calendar_for(day: str):
     """≥318 个升序交易日(含 day): 按 OSS daily_basic 日文件逐月倒序列出。
 
     包要求 calendar_for 仅在确认休市时返回 None、日历服务异常时抛错 ——
-    这里按文件存在性给出, 异常向上抛(会话置 failed 并告警)。"""
+    这里按文件存在性给出, 异常向上抛(会话置 failed 并告警)。
+
+    盘前当日 daily_basic 未传(15:30 才有) → 追加当日: 引擎只在交易日运行
+    (08:50 供应器), 且与最近数据日间隔 ≤15 天(覆盖最长节假日)才补。
+    2026-12-18 生产实锤: 会话版重写丢失此逻辑, 09:00 prepare 秒挂
+    "calendar 不足: 含当日=False", 全天档位报废。"""
     need = 318
     days: list = []
     month = pd.Timestamp(f"{day[:4]}-{day[4:6]}-01", tz=TZ)
@@ -188,6 +193,10 @@ def _calendar_for(day: str):
         month -= pd.Timedelta(days=32)
         month = month.replace(day=1)
     days = [d for d in days if d <= day]
+    if days and day not in days:
+        gap = (pd.Timestamp(day) - pd.Timestamp(days[-1])).days
+        if 0 < gap <= 15:
+            days.append(day)
     if len(days) < need or day not in days:
         raise RuntimeError(f"calendar 不足: {len(days)} 天(需 {need}), 含当日={day in days}")
     return days[-need:]
