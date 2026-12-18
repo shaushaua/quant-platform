@@ -606,6 +606,22 @@ def test_calendar_for_appends_today_before_daily_basic_upload(shadow):
             shadow._calendar_for("20270115")
 
 
+def test_boundary_snapshot_rescans_until_complete():
+    # 开盘换档毫秒级文件瞬失 → 有界重扫补齐(2026-12-18 09:31 实锤 KeyError)
+    from quant_platform.data.native_shm_reader import KIND_DEAL, KIND_ORDER, KIND_TICK
+    from quant_platform.live_engine import minagg_stream as ms
+
+    k = ("600000.SH", KIND_TICK), ("600000.SH", KIND_ORDER), ("600000.SH", KIND_DEAL)
+    incomplete = {k[0]: "/a", k[1]: "/b"}
+    complete = {**incomplete, k[2]: "/c"}
+    with mock.patch.object(ms, "_scan_pool_files", side_effect=[incomplete, incomplete, complete]), \
+            mock.patch.object(ms, "_boundary_counts", return_value={"cnt": 1}) as bc, \
+            mock.patch.object(ms.time, "sleep") as sl:
+        files, counts = ms._boundary_snapshot("/any", {"600000.SH"})
+    assert files == complete and counts == {"cnt": 1}
+    assert sl.call_count == 2 and bc.called
+
+
 def test_shadow_service_not_ready_skips_with_alert(shadow, tmp_path):
     svc = mock.MagicMock()
     svc.status = ("20261218", "failed")

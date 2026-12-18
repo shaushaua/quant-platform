@@ -154,6 +154,25 @@ def _scan_pool_files(shm_dir: str) -> Dict:
     return out
 
 
+def _boundary_snapshot(shm_dir: str, wanted_codes) -> tuple:
+    """边界时刻取完整文件集 + 各文件已提交行数。
+
+    开盘换档/部件滚动会造成毫秒级文件瞬失(2026-12-18 09:31:00.5 实锤:
+    000001.SZ tick 扫描缺失 → freeze KeyError → 按契约全会话终止)。
+    有界重扫等待补齐(10 次 × ~50ms, 远小于分钟预算); 仍缺则原样返回,
+    由 record_frozen 按契约报错终结会话。"""
+    from quant_platform.data.native_shm_reader import KIND_DEAL, KIND_ORDER, KIND_TICK
+
+    wanted = {(c, k) for c in wanted_codes for k in (KIND_TICK, KIND_ORDER, KIND_DEAL)}
+    files = _scan_pool_files(shm_dir)
+    for _ in range(10):
+        if wanted <= files.keys():
+            break
+        time.sleep(0.05)
+        files = _scan_pool_files(shm_dir)
+    return files, _boundary_counts(files, wanted_codes)
+
+
 def _publish_v2_window(store, labels, live_root: Path, day: str, start: str, stop: str) -> None:
     """[start, stop) 窗口 → eileen v2 增量 parquet(列投影 + 原子重命名)。
 
@@ -285,8 +304,7 @@ def main() -> int:
                     break
                 time.sleep(min(wait, 2.0))
             t0 = time.monotonic()
-            files = _scan_pool_files(shm_dir)
-            counts = _boundary_counts(files, set(store.codes))
+            files, counts = _boundary_snapshot(shm_dir, set(store.codes))
             from freeze import record_frozen
 
             try:
