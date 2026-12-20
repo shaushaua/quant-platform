@@ -752,3 +752,16 @@ def test_minagg_stream_stamps_naive_local():
     s = ms._stamp("20261217", "093100")
     assert s.tz is None and str(s) == "2026-12-17 09:31:00"
     assert ms._now().tz is None
+
+
+def test_initial_last_stop_anchors_to_first_produced_label():
+    # 盘中重启恢复: last_stop 若仍从 000000 起步, 每个档位 [000000,档位) 发布
+    # 恒缺早间分钟而报错, 当天窗口发布全灭(2026-12-20 彩排实锤: 09:40 重启
+    # → 09:45 报 "v2 窗口缺分钟 093100")。窗口起点必须锚定本会话首产标签;
+    # 正常早启动(first=首标签)行为零变化。
+    from quant_platform.live_engine import minagg_stream as ms
+
+    labels = ("093100", "093200", "093300", "093400", "094100", "094200")
+    assert ms._initial_last_stop("093100", labels) == "000000"
+    assert ms._initial_last_stop("094100", labels) == "094100"
+    assert ms._initial_last_stop("093400", labels) == "093400"

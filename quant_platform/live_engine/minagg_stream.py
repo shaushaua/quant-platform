@@ -269,6 +269,20 @@ def _publish_v1_snapshot(day: str, snap: str, live_root: Path) -> None:
     logger.info("[minagg-stream] v1 快照 %s 发布: %d 行 -> %s", snap, len(df), final.name)
 
 
+def _initial_last_stop(first: str, labels) -> str:
+    """本会话首个窗口起点。
+
+    正常早启动(first=LABELS[0]): "000000", 全天窗口完整 —— 行为与旧版逐字节一致。
+    盘中重启(first>首标签): 返回 first 本身 —— 早于 first 的分钟文件按"严禁
+    事后行数重建"契约永远不会有, 若仍从 000000 起步, 每个档位的
+    [000000,档位) 发布都恒缺早间分钟而报错, last_stop 卡死 000000,
+    当天窗口发布全灭(v2 与 v1 同一 try 一起死), eileen 盘中档全无增量
+    (2026-12-20 彩排实锤: 09:40 重启 → 09:45 报 "v2 窗口缺分钟 093100")。
+    窗口从首产标签起发, 区间内文件必然齐 —— 文件名即完整区间的协议仍然
+    诚实, 代价只是丢失重启前的分钟(契约本就不可补)。"""
+    return "000000" if labels.index(first) == 0 else first
+
+
 def main() -> int:
     logging.basicConfig(level=_env("LOG_LEVEL", "INFO"),
                         format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -320,7 +334,10 @@ def main() -> int:
 
     from stream_producer import Producer  # noqa: E402
 
-    last_stop = "000000"
+    last_stop = _initial_last_stop(first, LABELS)
+    if last_stop != "000000":
+        logger.warning("[minagg-stream] 盘中启动恢复: 首产分钟 %s, 窗口自此起发"
+                       "(早于此的分钟不可回补)", first)
     with Producer(store, workers=workers) as producer:
         for label in LABELS[LABELS.index(first):]:
             if _paused():
