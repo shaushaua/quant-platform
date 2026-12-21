@@ -36,6 +36,18 @@ PRODUCTS = ("000985", "932000")
 DEFAULT_CLOCKS = "093000,094500,103000,130000,133000,145000"
 _CLOCK_DEFAULT_DELAY = {"093000": 180.0, "145000": 120.0}
 
+# 北交所代码段(43/83/87/92): mkt_limit 自 2026-12-21 起含 XBEI 行, 引擎
+# _format_code 不识别 XBEI 兜底拼成 .XSHG → 包 account_snapshot 抛
+# "eileen exchange mismatch '920000.XSHG'"(2026-12-21 09:27 开盘档实锤,
+# 当日 360 行 BSE 涨跌停)。北交所不在 000985/932000 宇宙内, 滤除。
+_BSE_PREFIXES = ("43", "83", "87", "92")
+
+
+def _filter_a_share(d: Dict) -> Dict:
+    """dict 键为股票代码(带或不带交易所后缀均可), 剔除北交所段。"""
+    return {c: v for c, v in d.items()
+            if str(c).split(".")[0][:2] not in _BSE_PREFIXES}
+
 _STATE: Dict = {"day": None}
 _RUNNING = threading.Lock()
 
@@ -445,6 +457,7 @@ def run_eileen_shadow_tick(engine) -> None:
         limits = getattr(engine, "_daily_limit_prices", None) or {}
         if not limits:
             limits = _fallback_limits(td)
+        limits = _filter_a_share(limits)
         accts = _STATE.setdefault("accts", {})
         for p in PRODUCTS:
             accts.setdefault(p, _Account(f"eileen-shadow-{p}",

@@ -248,9 +248,12 @@ def pa_concat(tables):
 def _publish_v1_snapshot(day: str, snap: str, live_root: Path) -> None:
     """引擎分钟 F_ 产出 → eileen v1 快照 parquet(TradingDay/Time/ID_QI + F_ 列)。
 
-    引擎在 snap+~2s 写 {td}_{snap}.csv; 最多等 40s, 缺失告警跳过。"""
+    引擎在 snap+~2s 写 {td}_{snap}.csv; 最多等 90s, 缺失告警跳过。"""
     src = Path(_env("FACTOR_OUTPUT_PATH", "/data/factors")) / f"{day}_{snap}.csv"
-    deadline = time.time() + 40
+    # 40s 不够 14:50 档: 该分钟引擎日频计算(145000_daily)+分钟+position 三线
+    # 叠加, 分钟 CSV 实测拖到 +70s 落盘, 40s 等待以十几秒之差错过 → v1 缺失
+    # → 14:52 档位必挂(2026-12-21 实锤)。90s 仍在 1450 档位触发(snap+120s)前收口。
+    deadline = time.time() + 90
     while not src.is_file() and time.time() < deadline:
         time.sleep(1.0)
     if not src.is_file():
@@ -289,7 +292,12 @@ def main() -> int:
     day = _env("TRADING_DAY") or datetime.now(TZ).strftime("%Y%m%d")
     shm_dir = _env("NATIVE_SHM_DIR", "/data/quant/shm")
     root = Path(_env("MINAGG_STREAM_ROOT", "/data/quant/minagg-stream"))
-    live_root = Path(_env("EILEEN_LIVE_WINDOWS", "/data/quant/eileen-shadow/live_windows"))
+    # 默认必须与 eileen_shadow wrapper 的推导默认一致(work_dir=/data/factors/
+    # eileen-shadow → live_windows), 否则 pod 未显式设 EILEEN_LIVE_WINDOWS 时
+    # 两边各写各的默认路径, 档位读窗口 FileNotFoundError(2026-12-21 09:47/
+    # 10:32 实锤; 测试/彩排环境因总是显式设 env 而从未暴露)。
+    live_root = Path(_env("EILEEN_LIVE_WINDOWS",
+                          "/data/factors/eileen-shadow/live_windows"))
     workers = _env_int("MINAGG_STREAM_WORKERS", 40)
 
     _setup_bundle()
@@ -330,7 +338,15 @@ def main() -> int:
 
     root.mkdir(parents=True, exist_ok=True)
     live_root.mkdir(parents=True, exist_ok=True)
-    store = MinuteStore(str(root), day, codes)
+    # 当日已存在会话(盘中进程崩溃后重启): 沿用已冻结宇宙。universe.json 是
+    # 当日不可变文件, 重启时重新裁池(此刻 shm 覆盖面与早盘不同)会撞
+    # IMMUTABLE_INPUT_CONFLICT(2026-12-21 实锤); 传 None 即恢复模式。
+    if (Path(root) / day / "universe.json").is_file():
+        store = MinuteStore(str(root), day, None)
+        logger.info("[minagg-stream] 恢复当日会话: 沿用 universe.json, 宇宙 %d 只",
+                    len(store.codes))
+    else:
+        store = MinuteStore(str(root), day, codes)
 
     from stream_producer import Producer  # noqa: E402
 

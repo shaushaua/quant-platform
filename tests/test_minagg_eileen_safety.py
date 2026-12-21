@@ -765,3 +765,19 @@ def test_initial_last_stop_anchors_to_first_produced_label():
     assert ms._initial_last_stop("093100", labels) == "000000"
     assert ms._initial_last_stop("094100", labels) == "094100"
     assert ms._initial_last_stop("093400", labels) == "093400"
+
+
+def test_filter_a_share_drops_bse_limits():
+    # mkt_limit 2026-12-21 起含北交所行(XBEI), 引擎 _format_code 把 XBEI 兜底
+    # 拼成 .XSHG → 包 account_snapshot 抛 exchange mismatch '920000.XSHG'
+    # (2026-12-21 09:27 开盘档实锤)。limits 侧滤除北交所段(带/不带后缀)。
+    from quant_platform.inference.eileen_shadow import _filter_a_share
+
+    src = {"000001.XSHE": (11.0, 9.0), "920000.XSHG": (12.49, 6.73),
+           "600000.XSHG": (1.0, 2.0), "430047": (3.0, 4.0),
+           "830799.BJ": (5.0, 6.0), "870357": (7.0, 8.0),
+           "899050": (9.0, 9.5)}
+    out = _filter_a_share(src)
+    assert "920000.XSHG" not in out and "430047" not in out
+    assert "830799.BJ" not in out and "870357" not in out
+    assert "000001.XSHE" in out and "600000.XSHG" in out and "899050" in out
