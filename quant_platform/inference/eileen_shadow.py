@@ -8,8 +8,10 @@ DailyEileen 自带 08:45 清理 / 09:00 盘前准备(自主从 OSS 拉 317 天 d
 产物 OSS 归档。
 
 档位 = 包 INPUT_CONFIG["clocks"]: 093000/094500/103000/130000/133000/145000
-(13:00 档数据截至 11:30)。触发延迟缺省: 093000→+180s(避开老链路 09:30 推单),
-145000→+120s(避开 14:50/14:51 老调仓; v2 窗口 14:50 边界届时已完整), 其余 +120s。
+(13:00 档数据截至 11:30)。触发延迟缺省: 093000→-900s=09:15(开盘基准档全 T-1
+数据, 无任何盘中依赖, 提前出开盘虚拟仓位; 会话包未在 now<09:30 验证过, 盘前
+失败每分钟顺延重试到 09:30 为止), 145000→+120s(避开 14:50/14:51 老调仓; v2
+窗口 14:50 边界届时已完整), 其余 +120s。
 v2 增量由 minagg_stream 驱动进程发布到 EILEEN_LIVE_WINDOWS, 本模块经
 PublishedWindows 只读消费(文件名即完整区间确认)。
 """
@@ -34,7 +36,7 @@ PRODUCTS = ("000985", "932000")
 # 与包 INPUT_CONFIG["clocks"] 一致; 不在模块级导入包(.so 仅 linux x86_64,
 # 测试机/CI 无法 import), 改包时钟时同步改这里或用 env 覆盖。
 DEFAULT_CLOCKS = "093000,094500,103000,130000,133000,145000"
-_CLOCK_DEFAULT_DELAY = {"093000": 180.0, "145000": 120.0}
+_CLOCK_DEFAULT_DELAY = {"093000": -900.0, "145000": 120.0}
 
 # 北交所代码段(43/83/87/92): mkt_limit 自 2026-12-21 起含 XBEI 行, 引擎
 # _format_code 不识别 XBEI 兜底拼成 .XSHG → 包 account_snapshot 抛
@@ -503,6 +505,16 @@ def run_eileen_shadow_tick(engine) -> None:
         _alert("[eileen-shadow] " + td + " " + label, "\n".join(lines))
         _upload_shadow_oss(out_clock_dir, td, label)
     except Exception as exc:
+        # 开盘基准档(全 T-1)提前到 09:15 触发: 会话包从未在 now<09:30 下验证过,
+        # 盘前失败不永久跳档 —— 每分钟顺延重试, 09:30 起恢复原语义(失败标 done)。
+        now_x = datetime.now()
+        if label == "093000" and now_x < now_x.replace(hour=9, minute=30, second=0, microsecond=0):
+            logger.error("[eileen-shadow] %s %s 盘前失败(顺延重试): %s", td, label, exc, exc_info=True)
+            if time.time() - _STATE.get("preopen_fail_alert_at", 0.0) > 600:
+                _STATE["preopen_fail_alert_at"] = time.time()
+                _alert("[eileen-shadow] 开盘档盘前失败(顺延重试)",
+                       f"{td} {label}: {type(exc).__name__}: {str(exc)[:200]} —— 09:30 前每分钟重试")
+            return
         _STATE.setdefault("done_all", set()).add(label)
         logger.error("[eileen-shadow] %s %s 失败: %s", td, label, exc, exc_info=True)
         _alert("[eileen-shadow] 档位失败", f"{td} {label}: {type(exc).__name__}: {str(exc)[:200]}")

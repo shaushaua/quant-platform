@@ -397,9 +397,10 @@ def test_minagg_daily_uploads_full_day_to_oss(mc, tmp_path):
 # ── 会话版影子(eileen 2026-12-17 包) ─────────────────────────────────
 
 def test_shadow_clock_delays_default_around_old_windows(shadow):
-    # 0930→+180s 避开老链路 09:30 推单; 1450→+120s 避开 14:50/14:51 老调仓
-    # (v2 窗口 14:50 边界届时已由 minagg_stream 发布完整); 其余 +120s
-    assert shadow._clock_delay("093000") == 180.0
+    # 0930→-900s=09:15 开盘基准档(全 T-1, 无盘中依赖); 1450→+120s 避开
+    # 14:50/14:51 老调仓(v2 窗口 14:50 边界届时已由 minagg_stream 发布完整);
+    # 其余 +120s
+    assert shadow._clock_delay("093000") == -900.0
     assert shadow._clock_delay("094500") == 120.0
     assert shadow._clock_delay("130000") == 120.0
     assert shadow._clock_delay("145000") == 120.0
@@ -671,6 +672,55 @@ def test_shadow_paused_marks_done_without_run(shadow, tmp_path):
             mock.patch.dict(os.environ, _session_env(), clear=False):
         shadow.run_eileen_shadow_tick(eng)
     assert not svc.run_slot.called and "093000" in shadow._STATE["done_all"]
+
+
+def test_shadow_opening_slot_preopen_failure_defers(shadow, tmp_path):
+    import pandas as pd
+
+    # 开盘档 09:15 触发(全 T-1): 会话包未在 now<09:30 验证过, 盘前 run_slot
+    # 抛错不永久跳档 —— 每分钟顺延重试(09:30 恢复原语义)
+    svc = mock.MagicMock()
+    svc.status = ("20261218", "ready")
+    svc.run_slot.side_effect = RuntimeError("pre-open not allowed")
+    eng = _mk_engine("20261218")
+    eng.output_path = str(tmp_path)
+    eng._snapshot_latest_prices = lambda: {}
+    eng._daily_limit_prices = {}
+    alerts = []
+    with mock.patch.object(shadow, "_ensure_service", return_value=(svc, mock.MagicMock())), \
+            mock.patch.object(shadow, "_universe", return_value=pd.DataFrame({"code": ["600000"]})), \
+            mock.patch.object(shadow, "_fallback_close_prices", return_value={"600000": 10.0}), \
+            mock.patch.object(shadow, "_fallback_limits", return_value={}), \
+            mock.patch.object(shadow, "_alert", side_effect=lambda t, x: alerts.append(t)), \
+            mock.patch.object(shadow, "datetime", _FakeDT(datetime(2026, 12, 18, 9, 16, 5))), \
+            mock.patch.dict(os.environ, _session_env(), clear=False):
+        shadow.run_eileen_shadow_tick(eng)
+    assert svc.run_slot.called
+    assert "093000" not in shadow._STATE.get("done_all", set())
+    assert any("顺延重试" in t for t in alerts)
+
+
+def test_shadow_opening_slot_postopen_failure_marks_done(shadow, tmp_path):
+    import pandas as pd
+
+    # 同一失败在 09:30 之后保持原语义: 标 done 不再重试
+    svc = mock.MagicMock()
+    svc.status = ("20261218", "ready")
+    svc.run_slot.side_effect = RuntimeError("boom")
+    eng = _mk_engine("20261218")
+    eng.output_path = str(tmp_path)
+    eng._snapshot_latest_prices = lambda: {}
+    eng._daily_limit_prices = {}
+    with mock.patch.object(shadow, "_ensure_service", return_value=(svc, mock.MagicMock())), \
+            mock.patch.object(shadow, "_universe", return_value=pd.DataFrame({"code": ["600000"]})), \
+            mock.patch.object(shadow, "_fallback_close_prices", return_value={"600000": 10.0}), \
+            mock.patch.object(shadow, "_fallback_limits", return_value={}), \
+            mock.patch.object(shadow, "_alert"), \
+            mock.patch.object(shadow, "datetime", _FakeDT(datetime(2026, 12, 18, 9, 31, 5))), \
+            mock.patch.dict(os.environ, _session_env(), clear=False):
+        shadow.run_eileen_shadow_tick(eng)
+    assert svc.run_slot.called
+    assert "093000" in shadow._STATE["done_all"]
 
 
 def test_shadow_day_rollover_clears_stale_done(shadow, tmp_path):

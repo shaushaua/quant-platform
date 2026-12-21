@@ -136,7 +136,17 @@ spec:
             - name: MINUTE_SKIP_TIMES
               value: "09:30"
             - name: COMPUTE_SCHEDULES
-              value: "minute,minute_daily,daily,daily_position,open_position,open_precompute,auction_fetch,daily_basic_refresh,csi2000_signal,csi2000_open,csi2000_position"
+              value: "minute,minute_daily,daily,daily_position,open_position,open_precompute,auction_fetch,daily_basic_refresh,csi2000_signal,csi2000_open,csi2000_position,eileen_shadow"
+            # eileen 影子链(只算虚拟仓位不推单): 开盘基准档 09:15 触发(全 T-1
+            # 数据, 盘前失败每分钟顺延重试到 09:30), 其余档位 +120s。
+            # 注: 这三行与 COMPUTE_SCHEDULES 的 eileen_shadow 之前只存在于
+            # kubectl set env 的现役 spec(2026-12-21 起回填进 git)。
+            - name: EILEEN_SHADOW_ENABLED
+              value: "1"
+            - name: EILEEN_SHADOW_DELAY_093000
+              value: "-900"
+            - name: MINAGG_STREAM_ENABLED
+              value: "1"
             # 9:30 前预计算两产品建仓 targets: 失败即刻告警留补救窗口,
             # 9:30/9:31 只做竞价价过滤+推单; 缺失时回退当场重算(原行为)
             - name: OPEN_POSITION_PRECOMPUTE_TRIGGER_TIME
