@@ -272,18 +272,22 @@ def _publish_v1_snapshot(day: str, snap: str, live_root: Path) -> None:
     logger.info("[minagg-stream] v1 快照 %s 发布: %d 行 -> %s", snap, len(df), final.name)
 
 
-def _initial_last_stop(first: str, labels) -> str:
-    """本会话首个窗口起点。
+def _initial_last_stop(first: str, labels, store=None) -> str:
+    """本会话首个窗口起点 = 磁盘上已有分钟文件的最近档位(前一会话所产)。
 
-    正常早启动(first=LABELS[0]): "000000", 全天窗口完整 —— 行为与旧版逐字节一致。
-    盘中重启(first>首标签): 返回 first 本身 —— 早于 first 的分钟文件按"严禁
-    事后行数重建"契约永远不会有, 若仍从 000000 起步, 每个档位的
-    [000000,档位) 发布都恒缺早间分钟而报错, last_stop 卡死 000000,
-    当天窗口发布全灭(v2 与 v1 同一 try 一起死), eileen 盘中档全无增量
-    (2026-12-20 彩排实锤: 09:40 重启 → 09:45 报 "v2 窗口缺分钟 093100")。
-    窗口从首产标签起发, 区间内文件必然齐 —— 文件名即完整区间的协议仍然
-    诚实, 代价只是丢失重启前的分钟(契约本就不可补)。"""
-    return "000000" if labels.index(first) == 0 else first
+    正常早启动(无任何档位分钟): "000000", 全天窗口完整 —— 行为与旧版一致。
+    盘中重启: 旧版锚定"本会话首产分钟"(如 101000), 会发布 101000_103000
+    这类错名窗口 —— 会话侧按 {前档}_{档} 约定永远找不到 094500_103000
+    (2026-12-22 10:32 实锤, 当时靠看门狗重命名纠正)。改为锚定 store 里已
+    存在的最近档位分钟: 文件名协议不破; 重启死窗口期间缺的中间分钟由诚实
+    补数(Time 计数回填)补齐后窗口才发布, 补不齐就持续告警 —— 名字永远
+    正确。极早重启(有早间分钟但尚无任何档位)仍从 000000 起。"""
+    if store is None:
+        return "000000"
+    for s in reversed(SNAP_STOPS):
+        if store.file(s).is_file():
+            return s
+    return "000000"
 
 
 def main() -> int:
@@ -350,10 +354,10 @@ def main() -> int:
 
     from stream_producer import Producer  # noqa: E402
 
-    last_stop = _initial_last_stop(first, LABELS)
+    last_stop = _initial_last_stop(first, LABELS, store)
     if last_stop != "000000":
-        logger.warning("[minagg-stream] 盘中启动恢复: 首产分钟 %s, 窗口自此起发"
-                       "(早于此的分钟不可回补)", first)
+        logger.warning("[minagg-stream] 盘中启动恢复: 首产分钟 %s, 窗口自 %s 起发"
+                       "(缺的中间分钟待补数后才能发布)", first, last_stop)
     with Producer(store, workers=workers) as producer:
         for label in LABELS[LABELS.index(first):]:
             if _paused():

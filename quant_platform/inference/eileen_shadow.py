@@ -14,6 +14,19 @@ DailyEileen 自带 08:45 清理 / 09:00 盘前准备(自主从 OSS 拉 317 天 d
 窗口 14:50 边界届时已完整), 其余 +120s。
 v2 增量由 minagg_stream 驱动进程发布到 EILEEN_LIVE_WINDOWS, 本模块经
 PublishedWindows 只读消费(文件名即完整区间确认)。
+
+执行风控(2026-12-22 补齐, 影子层之后要进实盘):
+  宇宙侧: ST/退市过滤(与 native_engine._filter_st_codes 同规则, 引擎
+  _st_code6_set 同源) + 宇宙∩流式池(无数据流的票不可买 —— 2026-12-22
+  688311 买成无价持仓、account_snapshot require 死档的根因);
+  持仓侧: 有实时行情时, 无报价的持仓用 T-1 收盘冻结估值(停牌只估值不交易);
+  订单侧: 涨停不买(仅未持有, 老链路 interface.positions_to_orders 同规则)/
+  跌停不卖(EILEEN_SHADOW_SELL_GUARD, 老链路没有, 缺省开)/停牌双拦;
+  过闸腿落 dryrun_orders_{product}.csv, 被拦腿落 blocked_legs_{product}.csv。
+  影子链结构性不出单: EILEEN_SHADOW_DRY_RUN 缺省 1, 实盘接线时必须显式
+  置 0 才允许推单。
+  EILEEN_SHADOW_REAL_HOLDINGS=1: 两产品账本从实盘真实持仓+可用资金初始化
+  (全指 order-gateway /v1/positions+balance, 中证2000 yinhe 适配器, 全只读)。
 """
 from __future__ import annotations
 
@@ -49,6 +62,10 @@ def _filter_a_share(d: Dict) -> Dict:
     """dict 键为股票代码(带或不带交易所后缀均可), 剔除北交所段。"""
     return {c: v for c, v in d.items()
             if str(c).split(".")[0][:2] not in _BSE_PREFIXES}
+
+
+def _flag(name: str, default: str = "") -> bool:
+    return _env(name, default).lower() in {"1", "true", "yes", "y", "on"}
 
 _STATE: Dict = {"day": None}
 _RUNNING = threading.Lock()
@@ -96,7 +113,42 @@ class _Account:
         self.vol = pd.Series(dtype="float64")
         self.avail = pd.Series(dtype="float64")
         self.last = pd.Series(dtype="float64")
+        self.cap = pd.Series(dtype="float64")   # 券商可用约束(真实初始化, 冻结/锁定股)
         self.total = float(cash)
+        self.real = False
+
+    @classmethod
+    def from_real(cls, account_id: str, ctx) -> "_Account":
+        """从真实账户快照初始化(PortfolioContext 标准列, 全指/中证2000 两种
+        positions 命名都兼容: current_volume|qty, available_volume|available_qty)。
+
+        余额不可用(空/为零)直接 raise —— 调用方让档位顺延重试, 绝不拿空账户
+        当真实账本。"""
+        pos = ctx.positions
+        a = cls(account_id, 0.0)
+        if pos is not None and not pos.empty:
+            codes = pos["code"].astype(str).str.split(".").str[0].str.zfill(6)
+            vc = "current_volume" if "current_volume" in pos.columns else "qty"
+            ac = "available_volume" if "available_volume" in pos.columns else "available_qty"
+            vol = pd.to_numeric(pos.get(vc, 0), errors="coerce").fillna(0.0)
+            av = pd.to_numeric(pos.get(ac, vol), errors="coerce")
+            last = pd.to_numeric(pos.get("last_price", pd.Series(dtype=float)), errors="coerce")
+            a.vol = pd.Series(vol.to_numpy(), index=codes)
+            a.cap = pd.Series(np.minimum(av.fillna(vol), vol).to_numpy(), index=codes)
+            a.last = pd.Series(last.fillna(0.0).to_numpy(), index=codes)
+            a.vol = a.vol[a.vol > 0]
+            a.cap = a.cap.reindex(a.vol.index).fillna(0.0)
+            a.avail = a.cap.copy()
+            a.last = a.last.reindex(a.vol.index).fillna(0.0)
+        try:
+            cash = float(ctx.account["available_cash"].iloc[0])
+            total = float(ctx.account["total_asset"].iloc[0])
+        except Exception:
+            cash, total = 0.0, float("nan")
+        if not (cash > 0) or not (total > 0):
+            raise RuntimeError(f"{account_id} 真实账户余额不可用(available_cash={cash}, total_asset={total})")
+        a.cash, a.total, a.real = cash, total, True
+        return a
 
     def context(self, day: str, clock: str, px: pd.Series, limits: Dict):
         from .interface import PortfolioContext
@@ -132,13 +184,27 @@ class _Account:
         fees = float(audit["fees"]) if isinstance(audit, dict) and audit.get("fees") \
             else (buy_amount + sell_amount) * 0.0005
         old = self.vol.reindex(t["code"]).fillna(0.0)
-        new_vol = (old + buy - sell).clip(lower=0.0)
-        new_vol.index = t["code"]
-        # A 股 T+1: 今日买入不可卖 → 可用 = min(新持仓, 原持仓)
-        avail = pd.concat([new_vol, old], axis=1).min(axis=1)
-        self.vol = new_vol[new_vol > 0]
-        self.avail = avail[self.vol.index].fillna(0.0)
-        self.last = pd.Series(price, index=t["code"].values).reindex(self.vol.index).fillna(self.last)
+        new_leg = (old + buy - sell).clip(lower=0.0)
+        new_leg.index = t["code"]
+        # 账本全量保留: 不在本表里的既有持仓(真实初始化带入的宇宙外票)不丢
+        vol = dict(self.vol)
+        vol.update(new_leg.to_dict())
+        # A 股 T+1: 可用 = min(新持仓, 本档前持仓) —— 本档买入不可卖;
+        # 真实初始化再受券商可用 self.cap 约束(冻结/锁定股整日不可动)
+        basis = old.copy()
+        if len(self.cap):
+            cap = self.cap.reindex(t["code"])
+            basis = pd.concat([basis, cap], axis=1).min(axis=1)
+        avail_leg = pd.concat([new_leg, basis], axis=1).min(axis=1)
+        av = dict(self.avail)
+        av.update(avail_leg.to_dict())
+        self.vol = pd.Series(vol, dtype="float64")
+        self.vol = self.vol[self.vol > 0]
+        self.avail = pd.Series(av, dtype="float64").reindex(self.vol.index).fillna(0.0)
+        last_leg = pd.Series(price, index=t["code"].values)
+        self.last = self.last.copy()
+        self.last.update(last_leg[last_leg > 0])
+        self.last = self.last.reindex(self.vol.index)
         self.cash += sell_amount - buy_amount - fees
         return dict(buy_amount=buy_amount, sell_amount=sell_amount, fees=fees,
                     n_positions=int(len(self.vol)), cash=self.cash)
@@ -222,31 +288,97 @@ def oss2_iter(bucket, prefix):
     return oss2.ObjectIterator(bucket, prefix=prefix, max_keys=1000)
 
 
-def _universe(td: str) -> Optional[pd.DataFrame]:
-    """股票池 = T-1(最新可得日) 000985 成分股全截面(6 位码)。缓存当日。"""
-    if _STATE.get("uni_day") == td and _STATE.get("uni") is not None:
-        return _STATE["uni"]
+def _st_code6_set(td: str, engine=None) -> set:
+    """ST/退市 6 位码集合, 判定与老链路逐字一致(SEC_SHORT_NAME 大写含
+    "ST" 或含 "退" —— native_engine._filter_st_codes / trading_universe 同规则)。
+
+    优先用引擎当日已构建的 _st_code6_set(同源零成本); 引擎没有时从 OSS
+    T-1 daily_basic 现算兜底; 再不可得返回空集(不过滤)并 WARNING —— 与
+    老链路 daily_basic 缺失时的行为一致(fail-open, 不杀档)。缓存当日。"""
+    st = getattr(engine, "_st_code6_set", None)
+    if st:
+        return {str(c).split(".")[0].zfill(6) for c in st}
+    if _STATE.get("st_day") == td and _STATE.get("st_set") is not None:
+        return _STATE["st_set"]
     import io
 
     day_ts = pd.Timestamp(f"{td[:4]}-{td[4:6]}-{td[6:]}", tz=TZ)
     for _ in range(10):
         prev = (day_ts - pd.Timedelta(days=1)).strftime("%Y%m%d")
-        key = f"{prev[:4]}/{prev[:6]}/{prev}/{prev}_composition.parquet"
+        key = f"{prev[:4]}/{prev[:6]}/{prev}/{prev}_daily_basic_data.parquet"
         try:
             buf = _dat_bucket().get_object(key).read()
         except Exception:
             day_ts -= pd.Timedelta(days=1)
             continue
-        comp = pd.read_parquet(io.BytesIO(buf))
-        comp["ID_QI"] = comp["ID_QI"].astype(str).str.split(".").str[0].str.zfill(6)
-        q = comp[comp["INDEX_CODE"].astype(str).str[:6] == "000985"]
-        members = sorted(q["ID_QI"].unique().tolist())
-        if not members:
+        try:
+            df = pd.read_parquet(io.BytesIO(buf), columns=["ID_QI", "SEC_SHORT_NAME"])
+        except Exception:
+            df = pd.read_parquet(io.BytesIO(buf))
+            if "SEC_SHORT_NAME" not in df.columns:
+                logger.warning("[eileen-shadow] daily_basic 无 SEC_SHORT_NAME 列, ST 过滤跳过")
+                _STATE["st_set"], _STATE["st_day"] = set(), td
+                return set()
+        names = df["SEC_SHORT_NAME"].astype(str).str.upper()
+        mask = names.str.contains("ST", na=False) | names.str.contains("退", na=False)
+        st = set(df.loc[mask, "ID_QI"].astype(str).str.split(".").str[0].str.zfill(6))
+        _STATE["st_set"], _STATE["st_day"] = st, td
+        return st
+    logger.warning("[eileen-shadow] 10 天内找不到 daily_basic, ST 过滤跳过")
+    return set()
+
+
+def _universe(td: str, engine=None) -> Optional[pd.DataFrame]:
+    """股票池 = T-1(最新可得日) 000985 成分股全截面(6 位码), 剔 ST/退市与
+    无流式数据的票。成分成员缓存当日; 过滤每次现算(流式池文件盘中才落盘)。"""
+    if _STATE.get("uni_day") == td and _STATE.get("uni") is not None:
+        members = _STATE["uni"]
+    else:
+        import io
+
+        day_ts = pd.Timestamp(f"{td[:4]}-{td[4:6]}-{td[6:]}", tz=TZ)
+        members = []
+        for _ in range(10):
+            prev = (day_ts - pd.Timedelta(days=1)).strftime("%Y%m%d")
+            key = f"{prev[:4]}/{prev[:6]}/{prev}/{prev}_composition.parquet"
+            try:
+                buf = _dat_bucket().get_object(key).read()
+            except Exception:
+                day_ts -= pd.Timedelta(days=1)
+                continue
+            comp = pd.read_parquet(io.BytesIO(buf))
+            comp["ID_QI"] = comp["ID_QI"].astype(str).str.split(".").str[0].str.zfill(6)
+            q = comp[comp["INDEX_CODE"].astype(str).str[:6] == "000985"]
+            members = sorted(q["ID_QI"].unique().tolist())
             break
-        uni = pd.DataFrame({"code": members})
-        _STATE["uni"], _STATE["uni_day"] = uni, td
-        return uni
-    return None
+        if not members:
+            return None
+        _STATE["uni"], _STATE["uni_day"] = members, td
+    out = members
+    st = _st_code6_set(td, engine)
+    if st:
+        n0 = len(out)
+        out = [c for c in out if c not in st]
+        logger.info("[eileen-shadow] ST/退市过滤: %d -> %d (剔 %d)", n0, len(out), n0 - len(out))
+    # 宇宙∩流式池: 无三通道数据的票(停牌/未覆盖)不可买 —— 买进即次日无价
+    # 持仓, account_snapshot require("eileen unpriced holding") 死档
+    # (2026-12-22 688311 实锤)。池文件缺失(驱动未起/独立测试环境)跳过,
+    # 由 px T-1 冻结估值兜底防御。
+    pool_json = Path(_env("MINAGG_STREAM_ROOT", "/data/quant/minagg-stream")) / td / "universe.json"
+    if pool_json.is_file():
+        try:
+            sp = {str(c).split(".")[0].zfill(6)
+                  for c in json.loads(pool_json.read_text())["codes"]}
+            n0 = len(out)
+            out = [c for c in out if c in sp]
+            logger.info("[eileen-shadow] 宇宙∩流式池: %d -> %d (剔 %d 无数据流)",
+                        n0, len(out), n0 - len(out))
+        except Exception as exc:
+            logger.warning("[eileen-shadow] 流式池 %s 读取失败(%s), 跳过池过滤", pool_json, exc)
+    elif _STATE.get("pool_miss_day") != td:
+        _STATE["pool_miss_day"] = td
+        logger.info("[eileen-shadow] 流式池 %s 不存在, 跳过池过滤", pool_json)
+    return pd.DataFrame({"code": out})
 
 
 def _fallback_close_prices(td: str) -> "pd.Series":
@@ -291,6 +423,125 @@ def _fallback_limits(td: str) -> Dict:
         f = 0.20 if c[:2] in ("68", "30") else 0.10
         out[c] = (round(p * (1 + f), 2), round(p * (1 - f), 2))
     return out
+
+
+def _execution_gate(tb: pd.DataFrame, px: pd.Series, limits: Dict,
+                    cur_vol: pd.Series, frozen: set) -> tuple:
+    """影子执行层闸门(老链路语义 + 实盘三态), 只拦腿不做权重重分配。
+
+    涨停不买: 未持有 + 实时价 ≥ 涨停价 → 买单剔除 —— 与老链路
+    interface.positions_to_orders / _drop_limit_up_buy_orders 同规则
+    (已持有的加仓/卖出不拦)。
+    跌停不卖: 实时价 ≤ 跌停价 → 卖单剔除(老链路没有这条, 影子进实盘要有;
+    EILEEN_SHADOW_SELL_GUARD=0 关闭)。
+    停牌冻结: 无实时报价(frozen, T-1 收盘估值) → 买卖双拦。
+    返回 (过闸表, 拦截明细 list[dict]); 被拦腿归零, target 回落当前持仓。"""
+    t = tb.copy()
+    t["code"] = t["code"].astype(str).str.zfill(6)
+    code = t["code"]
+    price = code.map(px).to_numpy(dtype="float64")
+    buy = t["buy_volume"].to_numpy(dtype="float64")
+    sell = t["sell_volume"].to_numpy(dtype="float64")
+    held = code.isin(set(cur_vol.index)).to_numpy()
+    hi = code.map(lambda c: (limits.get(c) or (0.0, 0.0))[0]).to_numpy(dtype="float64")
+    lo = code.map(lambda c: (limits.get(c) or (0.0, 0.0))[1]).to_numpy(dtype="float64")
+    fz = code.isin(frozen).to_numpy()
+    reason = np.full(len(t), "", dtype=object)
+    m = (buy > 0) & (~held) & (hi > 0) & (price >= hi - 1e-6)
+    reason[m] = "LIMIT_UP_NO_BUY"
+    m = (sell > 0) & fz & (reason == "")
+    reason[m] = "SUSPENDED_NO_SELL"
+    if _flag("EILEEN_SHADOW_SELL_GUARD", "1"):
+        m = (sell > 0) & (lo > 0) & (price <= lo + 1e-6) & (reason == "")
+        reason[m] = "LIMIT_DOWN_NO_SELL"
+    m = (buy > 0) & fz & (reason == "")
+    reason[m] = "SUSPENDED_NO_BUY"
+    blocked = []
+    for i in np.nonzero(reason != "")[0]:
+        side = "buy" if buy[i] > 0 else "sell"
+        blocked.append({"code": str(code.iloc[i]), "side": side,
+                        "volume": float(buy[i] if side == "buy" else sell[i]),
+                        "price": float(price[i]), "reason": str(reason[i])})
+    t.loc[t.index[np.isin(reason, ("LIMIT_UP_NO_BUY", "SUSPENDED_NO_BUY"))], "buy_volume"] = 0.0
+    t.loc[t.index[np.isin(reason, ("LIMIT_DOWN_NO_SELL", "SUSPENDED_NO_SELL"))], "sell_volume"] = 0.0
+    mblk = np.nonzero(reason != "")[0]
+    if len(mblk):
+        t.iloc[mblk, t.columns.get_loc("target_volume")] = (
+            code.iloc[mblk].map(cur_vol).fillna(0.0).to_numpy())
+    return t, blocked
+
+
+def _write_dryrun(out_dir: Path, p: str, tb: pd.DataFrame, blocked: list,
+                  px: pd.Series) -> Dict:
+    """干跑订单落盘: 过闸腿 = 假如实盘就会下的单; 被拦腿单独成表带原因。
+
+    影子链结构性不出单(本模块无任何 push 路径); EILEEN_SHADOW_DRY_RUN
+    缺省 1 是给实盘接线预留的硬闸 —— 接线代码必须显式确认它为 0 才允许推单。"""
+    t = tb.copy()
+    t["code"] = t["code"].astype(str).str.zfill(6)
+    t["price"] = t["code"].map(px)
+    rows = []
+    for _, r in t.iterrows():
+        if r["buy_volume"] and r["buy_volume"] > 0:
+            rows.append({"code": r["code"], "side": "buy", "volume": float(r["buy_volume"]),
+                         "price": float(r["price"]), "amount": float(r["buy_volume"] * r["price"])})
+        if r["sell_volume"] and r["sell_volume"] > 0:
+            rows.append({"code": r["code"], "side": "sell", "volume": float(r["sell_volume"]),
+                         "price": float(r["price"]), "amount": float(r["sell_volume"] * r["price"])})
+    (out_dir / f"dryrun_orders_{p}.csv").write_text(
+        pd.DataFrame(rows, columns=["code", "side", "volume", "price", "amount"]).to_csv(index=False),
+        encoding="utf-8")
+    (out_dir / f"blocked_legs_{p}.csv").write_text(
+        pd.DataFrame(blocked, columns=["code", "side", "volume", "price", "reason"]).to_csv(index=False),
+        encoding="utf-8")
+    from collections import Counter
+    return dict(orders=len(rows), blocked=dict(Counter(b["reason"] for b in blocked)))
+
+
+def _init_real_accounts(engine, td: str, label: str, accts: Dict) -> None:
+    """两个产品账本从实盘真实持仓初始化(EILEEN_SHADOW_REAL_HOLDINGS=1)。
+
+    全指(000985): order-gateway /v1/positions + /v1/balance(与老链路同一条
+    只读通道); 中证2000(932000): 产品注册表 932000 基准规格的 yinhe 适配器
+    (ACCOUNT_MISMATCH 等接线错误硬中止, 不回退虚拟)。持仓/可用/资金落盘留痕。
+    失败 raise: 093000 盘前每分钟顺延重试, 09:30 后标 done 告警。"""
+    fetched = {}
+    try:
+        from ..broker.order_context import get_portfolio_context
+
+        ctx = get_portfolio_context(td, label)
+        if not ctx.meta.get("positions_usable"):
+            raise RuntimeError("gateway 持仓不可用(positions_usable=False)")
+        fetched["000985"] = ctx
+    except Exception as exc:
+        raise RuntimeError(f"全指真实持仓获取失败: {type(exc).__name__}: {exc}") from exc
+    try:
+        from .index_product import YinHeBrokerAdapter
+        from .product_registry import load_products_from_env
+
+        spec = next((s for s in load_products_from_env().values()
+                     if s.benchmark_code == "932000"), None)
+        if spec is None:
+            raise RuntimeError("产品注册表无 932000 基准产品(csi2000)")
+        fetched["932000"] = YinHeBrokerAdapter(spec).get_positions(td)
+    except Exception as exc:
+        raise RuntimeError(f"中证2000真实持仓获取失败: {type(exc).__name__}: {exc}") from exc
+    out_dir = _work_dir(engine) / "products" / f"{td}_real_init"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for p, ctx in fetched.items():
+        acct = _Account.from_real(f"eileen-shadow-{p}", ctx)
+        accts[p] = acct
+        (out_dir / f"real_holdings_{p}.csv").write_text(ctx.positions.to_csv(index=False), encoding="utf-8")
+        (out_dir / f"real_account_{p}.json").write_text(
+            json.dumps({"cash": acct.cash, "total": acct.total,
+                        "n_positions": int(len(acct.vol))},
+                       ensure_ascii=False, indent=1), encoding="utf-8")
+        logger.info("[eileen-shadow] %s 真实持仓初始化: %d 只, 可用资金 %.0f, 总资产 %.0f",
+                    p, len(acct.vol), acct.cash, acct.total)
+    _STATE["real_init_day"] = td
+    _alert("[eileen-shadow] 真实持仓初始化",
+           "\n".join(f"{p}: 持{len(accts[p].vol)}只 现金{accts[p].cash:.0f} 总{accts[p].total:.0f}"
+                     for p in fetched))
 
 
 def _work_dir(engine) -> Path:
@@ -445,25 +696,42 @@ def run_eileen_shadow_tick(engine) -> None:
                 _alert("[eileen-shadow] 会话未就绪",
                        f"{td} {label}: status=({status_day},{phase}) —— 档位顺延等准备完成")
             return
-        uni = _universe(td)
+        uni = _universe(td, engine)
         if uni is None or uni.empty:
             _alert("[eileen-shadow] 股票池为空", f"{td}: T-1 000985 成分读取失败")
             _STATE.setdefault("done_all", set()).add(label)
             return
-        px = _px_series(engine._snapshot_latest_prices() or {})
-        if len(px):
-            px_src = "实时快照"
-        else:
-            px = _fallback_close_prices(td)
-            px_src = "T-1收盘兜底" if len(px) else "空(无行情)"
         limits = getattr(engine, "_daily_limit_prices", None) or {}
         if not limits:
             limits = _fallback_limits(td)
         limits = _filter_a_share(limits)
         accts = _STATE.setdefault("accts", {})
+        if _flag("EILEEN_SHADOW_REAL_HOLDINGS") and _STATE.get("real_init_day") != td:
+            _init_real_accounts(engine, td, label, accts)   # 失败 raise → 顺延/告警
         for p in PRODUCTS:
             accts.setdefault(p, _Account(f"eileen-shadow-{p}",
                                          _env_float(f"EILEEN_SHADOW_CASH_{p}", 2e7 if p == "000985" else 1e7)))
+        # 行情: 实时快照优先; 有实时行情时, 无报价的持仓/宇宙票用 T-1 收盘补价
+        # 并标记 frozen(停牌冻结: 只估值不交易 —— 13:02 档 688311 无价持仓死档
+        # 的根治)。快照整体为空(盘前/夜间)走 T-1 全量兜底 = 开盘基准档设计语义,
+        # 不做涨跌停/停牌判定(昨收=昨停板不代表今开盘)。
+        snap_px = _px_series(engine._snapshot_latest_prices() or {})
+        frozen: set = set()
+        if len(snap_px):
+            px, px_src = snap_px, "实时快照"
+            need = set(uni["code"].astype(str))
+            for p in PRODUCTS:
+                need |= {str(c) for c in accts[p].vol.index}
+            fb = _fallback_close_prices(td)
+            miss = sorted(c for c in need if c not in px.index and fb.get(c, 0) > 0)
+            if miss:
+                px = pd.concat([px, fb.reindex(miss)])
+                frozen = set(miss)
+                logger.info("[eileen-shadow] 停牌冻结估值: %d 只用 T-1 收盘(%s…)",
+                            len(miss), ",".join(miss[:5]))
+        else:
+            px = _fallback_close_prices(td)
+            px_src = "T-1收盘兜底" if len(px) else "空(无行情)"
         contexts = {p: accts[p].context(td, label, px, limits) for p in PRODUCTS}
 
         t0 = time.time()
@@ -474,32 +742,44 @@ def run_eileen_shadow_tick(engine) -> None:
 
         def _audit_line(a: dict) -> str:
             keys = ("plan_id", "total_planned", "released", "post_cash", "cash_ratio",
-                    "risk_breach", "max_risk_excess", "solver_warning", "lp_failed")
+                    "risk_breach", "max_risk_excess", "solver_warning", "lp_failed",
+                    "exit_requested", "exit_planned", "exit_pending")  # v27 清仓统计(计划口径)
             return " ".join(f"{k}={a.get(k)}" for k in keys if a.get(k) is not None)
 
-        lines = [f"{td} {label} 用时{seconds}s 池{len(uni)} 有价{len(px)}({px_src})"]
+        lines = [f"{td} {label} 用时{seconds}s 池{len(uni)} 有价{len(px)}({px_src})"
+                 + (" 冻结%d只" % len(frozen) if frozen else "")
+                 + ("" if _flag("EILEEN_SHADOW_DRY_RUN", "1") else " ⚠DRY_RUN=0")]
         summary_accts = {}
+        out_clock_dir = _work_dir(engine) / "products" / f"{td}_{label}"
+        out_clock_dir.mkdir(parents=True, exist_ok=True)
         for p in PRODUCTS:
             tb = tables[p]
             audit = dict(tb.attrs.get("audit") or {})
+            blocked: list = []
+            if len(snap_px):
+                tb, blocked = _execution_gate(tb, px, limits, accts[p].vol, frozen)
             fill = accts[p].apply_targets(tb, px, audit)
+            gate = _write_dryrun(out_clock_dir, p, tb, blocked, px)
             pos = tb["position"].astype(float)
             lines.append(
                 f"{p}: {len(tb)}行 非零{int((pos > 0).sum())} 权重和{pos.sum():.4f} 最大{pos.max():.4f} "
                 f"买{fill['buy_amount']:.0f} 卖{fill['sell_amount']:.0f} 费{fill['fees']:.0f} "
-                f"总资产{accts[p].total:.0f} 持{fill['n_positions']}只 现金{fill['cash']:.0f} | {_audit_line(audit)}")
+                f"总资产{accts[p].total:.0f} 持{fill['n_positions']}只 现金{fill['cash']:.0f}"
+                + (f" 拦{sum(gate['blocked'].values())}腿{gate['blocked']}" if gate["blocked"] else "")
+                + f" | {_audit_line(audit)}")
             summary_accts[p] = {"total": round(accts[p].total, 2), "cash": round(accts[p].cash, 2),
                                 "n_positions": int(len(accts[p].vol)),
                                 "buy_amount": fill["buy_amount"], "sell_amount": fill["sell_amount"],
-                                "fees": fill["fees"], "audit": audit}
+                                "fees": fill["fees"], "audit": audit,
+                                "real": accts[p].real, "gate": gate}
             if audit.get("risk_breach") or audit.get("lp_failed") or audit.get("solver_warning"):
                 logger.warning("[eileen-shadow] %s %s %s audit 异常: %s", td, label, p,
                                json.dumps(audit, ensure_ascii=False, default=str)[:800])
-        out_clock_dir = _work_dir(engine) / "products" / f"{td}_{label}"
-        out_clock_dir.mkdir(parents=True, exist_ok=True)
         (out_clock_dir / "shadow_summary.json").write_text(
             json.dumps({"clock": label, "seconds": seconds, "universe": len(uni),
                         "prices": len(px), "price_src": px_src, "limits": len(limits),
+                        "frozen": sorted(frozen), "real_holdings": _STATE.get("real_init_day") == td,
+                        "dry_run": _flag("EILEEN_SHADOW_DRY_RUN", "1"),
                         "accounts": summary_accts},
                        ensure_ascii=False, indent=1, default=str), encoding="utf-8")
         _alert("[eileen-shadow] " + td + " " + label, "\n".join(lines))

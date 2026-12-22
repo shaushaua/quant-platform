@@ -145,6 +145,11 @@ spec:
               value: "1"
             - name: EILEEN_SHADOW_DELAY_093000
               value: "-900"
+            # 影子执行层(2026-12-22): 账本从两产品实盘真实持仓+可用资金初始化
+            # (全指 order-gateway / 中证2000 yinhe, 只读); 明日全链路干跑验证。
+            # 取数失败 093000 档顺延重试到 09:30。仍不推单(DRY_RUN 缺省 1)。
+            - name: EILEEN_SHADOW_REAL_HOLDINGS
+              value: "1"
             - name: MINAGG_STREAM_ENABLED
               value: "1"
             # 9:30 前预计算两产品建仓 targets: 失败即刻告警留补救窗口,

@@ -46,13 +46,25 @@ class _FakeDT:
 
 
 @pytest.fixture
-def shadow():
+def shadow(tmp_path_factory):
+    # EILEEN_PACKAGE_DIR 指向 tmp 副本: _ensure_service 会重写包内 optimizer
+    # 的 ledger_path —— 不隔离的话真跑一次就把仓库文件写脏(b991f96 曾把
+    # MagicMock 路径提交进仓库, v27 替换时才清掉)。.so 在 mac 不可导入,
+    # _ensure_service 只读 optimizer json, 拷这两个 2KB 文件即完整防护。
     from importlib import reload
+    from pathlib import Path
+    import shutil
 
     from quant_platform.inference import eileen_shadow as es
 
-    reload(es)          # 清模块级 _STATE / _last_busy_alert
-    return es
+    pkg = tmp_path_factory.mktemp("eileen-pkg") / "eileen"
+    pkg.mkdir(parents=True)
+    src = Path(es.__file__).resolve().parent / "eileen"
+    for f in src.glob("optimizer_*.json"):
+        shutil.copy(f, pkg / f.name)
+    with mock.patch.dict(os.environ, {"EILEEN_PACKAGE_DIR": str(pkg)}, clear=False):
+        reload(es)      # 清模块级 _STATE / _last_busy_alert
+        yield es
 
 
 def _tick(shadow, now, **env):
@@ -804,17 +816,30 @@ def test_minagg_stream_stamps_naive_local():
     assert ms._now().tz is None
 
 
-def test_initial_last_stop_anchors_to_first_produced_label():
-    # 盘中重启恢复: last_stop 若仍从 000000 起步, 每个档位 [000000,档位) 发布
-    # 恒缺早间分钟而报错, 当天窗口发布全灭(2026-12-20 彩排实锤: 09:40 重启
-    # → 09:45 报 "v2 窗口缺分钟 093100")。窗口起点必须锚定本会话首产标签;
-    # 正常早启动(first=首标签)行为零变化。
+def test_initial_last_stop_anchors_to_latest_existing_stop(tmp_path):
+    # 盘中重启: 窗口起点锚定"磁盘上已有分钟文件的最近档位"(前一会话所产) ——
+    # 旧版锚定本会话首产分钟会发布 101000_103000 这类错名窗口, 会话侧按
+    # {前档}_{档} 约定找不到 094500_103000(2026-12-22 10:32 实锤)。正常早启动
+    # 仍 000000; 有早间分钟但尚无档位也 000000; 无 store(兼容旧签名)000000。
     from quant_platform.live_engine import minagg_stream as ms
 
-    labels = ("093100", "093200", "093300", "093400", "094100", "094200")
-    assert ms._initial_last_stop("093100", labels) == "000000"
-    assert ms._initial_last_stop("094100", labels) == "094100"
-    assert ms._initial_last_stop("093400", labels) == "093400"
+    class _Store:
+        def __init__(self, root):
+            self.root = root
+
+        def file(self, label):
+            return self.root / f"{label}.arrow"
+
+    labels = ("093000", "094500", "103000", "113000")
+    store = _Store(tmp_path)
+    assert ms._initial_last_stop("093000", labels, store) == "000000"
+    assert ms._initial_last_stop("094100", labels) == "000000"
+    (tmp_path / "093500.arrow").write_bytes(b"")     # 有早间分钟但无档位
+    assert ms._initial_last_stop("101000", labels, store) == "000000"
+    (tmp_path / "094500.arrow").write_bytes(b"")     # 前会话产到 09:45 档
+    assert ms._initial_last_stop("101000", labels, store) == "094500"
+    (tmp_path / "103000.arrow").write_bytes(b"")
+    assert ms._initial_last_stop("110100", labels, store) == "103000"
 
 
 def test_filter_a_share_drops_bse_limits():
@@ -831,3 +856,231 @@ def test_filter_a_share_drops_bse_limits():
     assert "920000.XSHG" not in out and "430047" not in out
     assert "830799.BJ" not in out and "870357" not in out
     assert "000001.XSHE" in out and "600000.XSHG" in out and "899050" in out
+
+
+# ── 2026-12-22 影子执行层: ST/流式池过滤 + 三态闸门 + 真实持仓 ────────
+
+
+def test_universe_filters_st_and_stream_pool(shadow, tmp_path):
+    import pandas as pd
+
+    shadow._STATE.update({"uni": ["000001", "600000", "600001", "688311"],
+                          "uni_day": "20261222"})
+    engine = mock.MagicMock()
+    engine._st_code6_set = {"600001"}                 # 与老链路同源判定
+    pool = tmp_path / "20261222" / "universe.json"
+    pool.parent.mkdir(parents=True)
+    pool.write_text('{"codes": ["600000.SH", "600001.SZ", "000001.SZ"]}', encoding="utf-8")
+    with mock.patch.dict(os.environ, {"MINAGG_STREAM_ROOT": str(tmp_path)}, clear=False):
+        uni = shadow._universe("20261222", engine)
+    # 600001=ST 剔; 688311 无数据流(不在池内, 不可买)剔
+    assert uni["code"].tolist() == ["000001", "600000"]
+
+
+def test_universe_st_from_daily_basic_fallback(shadow):
+    import pandas as pd
+
+    shadow._STATE.update({"uni": ["600000", "000003"], "uni_day": "20261222"})
+    bucket = mock.MagicMock()
+    bucket.get_object.return_value.read.return_value = pd.DataFrame({
+        "ID_QI": ["600000.XSHG", "000003.XSHE", "000004.XSHE"],
+        "SEC_SHORT_NAME": ["浦发银行", "*ST东电", "退市西水"],
+    }).to_parquet(index=False)
+    with mock.patch.object(shadow, "_dat_bucket", return_value=bucket):
+        uni = shadow._universe("20261222", None)
+    assert uni["code"].tolist() == ["600000"]
+
+
+def test_execution_gate_old_chain_semantics(shadow):
+    import pandas as pd
+
+    tb = pd.DataFrame({
+        "code": ["600000", "600519", "000001", "688311", "300750", "000002", "000004"],
+        "position": [0.1] * 7,
+        "target_volume": [1000, 700, 0, 500, 0, 0, 0],
+        "buy_volume": [1000, 200, 0, 500, 0, 0, 0],
+        "sell_volume": [0, 0, 2000, 0, 800, 100, 300],
+    })
+    px = pd.Series({"600000": 11.0, "600519": 100.0, "000001": 9.05, "688311": 10.0,
+                    "300750": 8.9, "000002": 10.0, "000004": 5.0})
+    limits = {"600000": (11.0, 9.0), "600519": (100.0, 90.0), "000001": (11.0, 9.0),
+              "688311": (12.0, 8.0), "300750": (10.0, 9.0)}
+    cur_vol = pd.Series({"600519": 500.0, "000001": 2000.0, "300750": 800.0,
+                         "000002": 100.0, "000004": 300.0})
+    frozen = {"688311", "000004"}
+    out, blocked = shadow._execution_gate(tb, px, limits, cur_vol, frozen)
+    b = {x["code"]: x["reason"] for x in blocked}
+    # 涨停不买: 未持有 + 价=涨停 → 买单剔, target 回落 0(老链路同规则)
+    assert b["600000"] == "LIMIT_UP_NO_BUY"
+    assert out.loc[out["code"] == "600000", "buy_volume"].iloc[0] == 0
+    assert out.loc[out["code"] == "600000", "target_volume"].iloc[0] == 0
+    # 已持有的加仓不拦(老链路 at_high_limit 只拦未持有)
+    assert out.loc[out["code"] == "600519", "buy_volume"].iloc[0] == 200
+    # 停牌冻结: 买/卖双拦, target 回落当前持仓
+    assert b["688311"] == "SUSPENDED_NO_BUY"
+    assert b["000004"] == "SUSPENDED_NO_SELL"
+    assert out.loc[out["code"] == "000004", "target_volume"].iloc[0] == 300
+    # 跌停不卖(影子执行层新增, 老链路没有): 价 8.9 ≤ 低 9.0
+    assert b["300750"] == "LIMIT_DOWN_NO_SELL"
+    assert out.loc[out["code"] == "300750", "target_volume"].iloc[0] == 800
+    # 正常腿不动: 000001 卖 9.05 > 低 9.0; 000002 无涨跌停数据不拦
+    assert out.loc[out["code"] == "000001", "sell_volume"].iloc[0] == 2000
+    assert out.loc[out["code"] == "000002", "sell_volume"].iloc[0] == 100
+
+
+def test_execution_gate_sell_guard_switch(shadow):
+    import pandas as pd
+
+    tb = pd.DataFrame({"code": ["300750"], "position": [0.1],
+                       "target_volume": [0], "buy_volume": [0], "sell_volume": [800]})
+    px = pd.Series({"300750": 8.9})
+    limits = {"300750": (10.0, 9.0)}
+    cur_vol = pd.Series({"300750": 800.0})
+    with mock.patch.dict(os.environ, {"EILEEN_SHADOW_SELL_GUARD": "0"}, clear=False):
+        out, blocked = shadow._execution_gate(tb, px, limits, cur_vol, set())
+    assert blocked == [] and out["sell_volume"].iloc[0] == 800
+
+
+def test_account_from_real_and_offtable_holdings(shadow):
+    import pandas as pd
+
+    ctx = mock.MagicMock()
+    ctx.positions = pd.DataFrame({
+        "code": ["600000", "000001", "688311"],
+        "current_volume": [1000, 2000, 500],
+        "available_volume": [1000, 1500, 0],      # 000001 冻 500; 688311 全冻(停牌)
+        "last_price": [10.0, 5.0, 20.0],
+    })
+    ctx.account = pd.DataFrame([{"total_asset": 1_500_000.0, "available_cash": 300_000.0,
+                                 "market_value": 1_200_000.0}])
+    a = shadow._Account.from_real("eileen-shadow-000985", ctx)
+    assert a.real and a.cash == 300_000.0 and a.total == 1_500_000.0
+    assert int(a.vol["688311"]) == 500 and int(a.avail["688311"]) == 0
+    assert int(a.avail["000001"]) == 1500
+    # 调仓表不含 688311(已剔出宇宙): 表外持仓不丢, 券商可用 cap 约束仍在
+    tb = pd.DataFrame({"code": ["600000", "000001"], "position": [0.5, 0.5],
+                       "target_volume": [2000, 1000], "buy_volume": [1000, 0],
+                       "sell_volume": [0, 1000]})
+    px = pd.Series({"600000": 10.0, "000001": 5.0})
+    fill = a.apply_targets(tb, px, None)
+    assert int(a.vol["688311"]) == 500                    # 表外持仓保留
+    assert int(a.vol["600000"]) == 2000
+    assert int(a.avail["600000"]) == 1000                 # T+1: 本档买入不可用
+    assert int(a.vol["000001"]) == 1000
+    assert int(a.avail["000001"]) == 1000                 # min(新1000, 券商cap1500)
+    assert fill["n_positions"] == 3
+    assert a.cash == 300_000.0 + 5000.0 - 10000.0 - 0.0005 * 15000.0
+    # 余额不可用 → raise(调用方顺延重试, 绝不拿空账户当真实账本)
+    ctx2 = mock.MagicMock()
+    ctx2.positions = pd.DataFrame()
+    ctx2.account = pd.DataFrame()
+    with pytest.raises(RuntimeError, match="余额不可用"):
+        shadow._Account.from_real("x", ctx2)
+
+
+def test_write_dryrun_orders_and_blocked(shadow, tmp_path):
+    import csv
+
+    import pandas as pd
+
+    tb = pd.DataFrame({"code": ["600000", "000001"], "position": [0.5, 0.5],
+                       "target_volume": [2000, 1000], "buy_volume": [1000, 0],
+                       "sell_volume": [0, 1000]})
+    px = pd.Series({"600000": 10.0, "000001": 5.0})
+    blocked = [{"code": "688311", "side": "sell", "volume": 500.0, "price": 20.0,
+                "reason": "SUSPENDED_NO_SELL"}]
+    gate = shadow._write_dryrun(tmp_path, "000985", tb, blocked, px)
+    assert gate == {"orders": 2, "blocked": {"SUSPENDED_NO_SELL": 1}}
+    rows = list(csv.DictReader((tmp_path / "dryrun_orders_000985.csv")
+                               .read_text(encoding="utf-8").splitlines()))
+    assert [(r["code"], r["side"]) for r in rows] == [("600000", "buy"), ("000001", "sell")]
+    blk = list(csv.DictReader((tmp_path / "blocked_legs_000985.csv")
+                              .read_text(encoding="utf-8").splitlines()))
+    assert blk[0]["reason"] == "SUSPENDED_NO_SELL" and blk[0]["code"] == "688311"
+
+
+def test_shadow_tick_real_holdings_and_gate_integration(shadow, tmp_path):
+    # 明日全链路干跑的主路径: 真实持仓初始化(两产品) + 停牌冻结估值 +
+    # 执行闸门 + 干跑订单/被拦腿落盘。全部外部通道 mock。
+    import json
+
+    import pandas as pd
+
+    real_ctx = mock.MagicMock()
+    real_ctx.meta = {"positions_usable": True}
+    real_ctx.positions = pd.DataFrame({
+        "code": ["600000", "688311"], "current_volume": [1000, 500],
+        "available_volume": [1000, 500], "last_price": [10.0, 20.0]})
+    real_ctx.account = pd.DataFrame([{"total_asset": 400_000.0, "available_cash": 150_000.0,
+                                      "market_value": 250_000.0}])
+    yinhe_ctx = mock.MagicMock()
+    yinhe_ctx.positions = pd.DataFrame({
+        "code": ["000001"], "qty": [2000], "available_qty": [2000], "last_price": [5.0]})
+    yinhe_ctx.account = pd.DataFrame([{"total_asset": 200_000.0, "available_cash": 190_000.0,
+                                       "market_value": 10_000.0}])
+    svc = mock.MagicMock()
+    svc.status = ("20261222", "ready")
+    # 000985: 卖 688311(停牌冻结, 应拦) + 买 600519(涨停未持有, 应拦)
+    # 932000: 正常买 000002
+    tb985 = pd.DataFrame({"code": ["688311", "600519"], "position": [0.0, 0.1],
+                          "target_volume": [0, 300], "buy_volume": [0, 300],
+                          "sell_volume": [500, 0]})
+    tb985.attrs["audit"] = {}
+    tb2k = pd.DataFrame({"code": ["000002"], "position": [0.2],
+                         "target_volume": [1000], "buy_volume": [1000], "sell_volume": [0]})
+    tb2k.attrs["audit"] = {}
+    svc.run_slot.return_value = {"000985": tb985, "932000": tb2k}
+    eng = _mk_engine("20261222")
+    eng.output_path = str(tmp_path)
+    eng._snapshot_latest_prices = lambda: {"600000.XSHG": 10.5, "600519.XSHG": 100.0,
+                                           "000001.XSHE": 5.2, "000002.XSHE": 4.0}
+    eng._daily_limit_prices = {"600519": (100.0, 90.0), "688311": (22.0, 18.0),
+                               "600000": (11.5, 9.5), "000002": (4.4, 3.6)}
+    fake_adapter = mock.MagicMock()
+    fake_adapter.get_positions.return_value = yinhe_ctx
+    fake_registry = mock.MagicMock()
+    fake_spec = mock.MagicMock()
+    fake_spec.benchmark_code = "932000"
+    fake_registry.values.return_value = [fake_spec]
+    out = tmp_path / "eileen-shadow"
+    with mock.patch.object(shadow, "_ensure_service", return_value=(svc, mock.MagicMock())), \
+            mock.patch.object(shadow, "_universe",
+                              return_value=pd.DataFrame({"code": ["600000", "600519", "000002"]})), \
+            mock.patch.object(shadow, "_fallback_close_prices",
+                              return_value=pd.Series({"688311": 20.0})), \
+            mock.patch("quant_platform.broker.order_context.get_portfolio_context",
+                       return_value=real_ctx), \
+            mock.patch("quant_platform.inference.product_registry.load_products_from_env",
+                       return_value=fake_registry), \
+            mock.patch("quant_platform.inference.index_product.YinHeBrokerAdapter",
+                       return_value=fake_adapter), \
+            mock.patch.object(shadow, "_alert"), \
+            mock.patch.object(shadow, "_upload_shadow_oss"), \
+            mock.patch.object(shadow, "datetime",
+                              _FakeDT(datetime(2026, 12, 22, 9, 33, 30))), \
+            mock.patch.dict(os.environ, _session_env(
+                EILEEN_SHADOW_WORK_DIR=str(out), EILEEN_SHADOW_REAL_HOLDINGS="1"), clear=False):
+        shadow.run_eileen_shadow_tick(eng)
+    assert "093000" in shadow._STATE["done_all"]
+    accts = shadow._STATE["accts"]
+    assert accts["000985"].real and accts["932000"].real
+    assert accts["000985"].cash == 150_000.0
+    # 688311 停牌卖单被拦 → 持仓不丢; 600519 涨停买单被拦
+    assert int(accts["000985"].vol["688311"]) == 500
+    assert "600519" not in accts["000985"].vol.index
+    assert int(accts["932000"].vol["000002"]) == 1000
+    d = out / "products" / "20261222_093000"
+    import csv as _csv
+
+    blk = list(_csv.DictReader((d / "blocked_legs_000985.csv")
+                               .read_text(encoding="utf-8").splitlines()))
+    reasons = {r["code"]: r["reason"] for r in blk}
+    assert reasons.get("688311") == "SUSPENDED_NO_SELL"
+    assert reasons.get("600519") == "LIMIT_UP_NO_BUY"
+    orders = list(_csv.DictReader((d / "dryrun_orders_932000.csv")
+                                  .read_text(encoding="utf-8").splitlines()))
+    assert orders and orders[0]["code"] == "000002" and orders[0]["side"] == "buy"
+    summary = json.loads((d / "shadow_summary.json").read_text(encoding="utf-8"))
+    assert summary["real_holdings"] is True and summary["dry_run"] is True
+    assert summary["frozen"] == ["688311"]
+    assert (out / "products" / "20261222_real_init" / "real_holdings_000985.csv").is_file()
