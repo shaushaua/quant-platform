@@ -9,7 +9,7 @@
     0.025,
     0.7
   ],
-  "ledger_path": "<MagicMock name='mock.output_path' id='4534207216'>/eileen-shadow/ledger/turnover.sqlite3",
+  "ledger_path": "~/.local/state/eileen/c_v1.sqlite3",
   "opening_funding_threshold": 0.8,
   "daily_turnover": 0.35,
   "retry": {
@@ -48,7 +48,7 @@
   "cash_low": 0.003,
   "cash_high": 0.005,
   "specific_strength": 0.0,
-  "trade_l2_multiplier": 0.0,
-  "style_l2_multiplier": 0.0,
+  "trade_l2_multiplier": 1.0,
+  "style_l2_multiplier": 1.0,
   "turnover_budget": 0.3
 }

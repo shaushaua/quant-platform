@@ -1,6 +1,6 @@
 {
   "benchmark": "932000",
-  "min_constituent_weight": 0.7,
+  "min_constituent_weight": 0.6,
   "fractions": [
     0.15,
     0.075,
@@ -9,7 +9,7 @@
     0.025,
     0.7
   ],
-  "ledger_path": "<MagicMock name='mock.output_path' id='4534207216'>/eileen-shadow/ledger/turnover.sqlite3",
+  "ledger_path": "~/.local/state/eileen/c_v1.sqlite3",
   "opening_funding_threshold": 0.8,
   "daily_turnover": 0.35,
   "retry": {
