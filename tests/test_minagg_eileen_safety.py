@@ -1079,10 +1079,17 @@ def test_auction_revise_gates_opening_orders_after_0926(shadow, tmp_path):
     d = out / "products" / "20261223_093000"
     orig = list(csv.DictReader((d / "dryrun_orders_000985.csv").read_text(encoding="utf-8").splitlines()))
     assert any(r["code"] == "600519" and r["side"] == "buy" for r in orig)  # 原始单含涨停买
-    # 9:26:30 → 竞价复核
+    # 9:26:30(老链路 auction_fetch 同刻) → 错峰不触发
     with mock.patch.object(shadow, "_ensure_service", return_value=(svc, mock.MagicMock())), \
             mock.patch.object(shadow, "_alert"), \
             mock.patch.object(shadow, "datetime", _FakeDT(datetime(2026, 12, 23, 9, 26, 30))), \
+            mock.patch.dict(os.environ, env, clear=False):
+        shadow.run_eileen_shadow_tick(eng)
+    assert shadow._STATE.get("auction_day") is None
+    # 9:27:30 → 竞价复核
+    with mock.patch.object(shadow, "_ensure_service", return_value=(svc, mock.MagicMock())), \
+            mock.patch.object(shadow, "_alert"), \
+            mock.patch.object(shadow, "datetime", _FakeDT(datetime(2026, 12, 23, 9, 27, 30))), \
             mock.patch.dict(os.environ, env, clear=False):
         shadow.run_eileen_shadow_tick(eng)
     assert shadow._STATE.get("auction_day") == "20261223"

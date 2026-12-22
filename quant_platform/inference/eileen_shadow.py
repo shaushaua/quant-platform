@@ -499,12 +499,13 @@ def _write_dryrun(out_dir: Path, p: str, tb: pd.DataFrame, blocked: list,
 
 
 def _auction_revise(engine, td: str) -> bool:
-    """9:26 后对开盘档订单补涨停复核(对齐老链路 auction_fetch 时序)。
+    """9:27 对开盘档订单补涨停复核(对齐老链路 auction_fetch 时序, 错峰 1 分钟)。
 
     老链路: 9:25 竞价撮合 → 9:26 auction_fetch 用竞价价标记"未持有一字
     涨停"并剔除(全指还做权重重分配), 9:30 推单前幂等兜底 —— 涨停判定从
     不发生在竞价前。影子层 09:15 开盘档全 T-1 价无闸(设计如此), 但其
-    dryrun_orders 不是实盘口径; 本函数在竞价价可得后用引擎同一取价方法
+    dryrun_orders 不是实盘口径; 本函数在竞价价可得后(9:27 起, 与老链路
+    9:26 错开避免同刻取价)用引擎同一取价方法
     (_snapshot_target_prices_from_external, 与老链路同源)对 093000 档订单
     复跑 _execution_gate, 产出 *_auction.csv = 实盘 9:30 会推的开盘单口径。
     拿不到价的票不拦(老链路同款: 调仓优先, 只告警缺失)。账本不动(虚拟
@@ -707,13 +708,14 @@ def run_eileen_shadow_tick(engine) -> None:
         logger.error("[eileen-shadow] 服务启动失败: %s", exc, exc_info=True)
         return
 
-    # 9:26 后对开盘档订单补竞价复核(老链路 auction_fetch 同款时序, 涨停判定
-    # 不早于竞价)。竞价价未就绪每分钟顺延; EILEEN_SHADOW_AUCTION_REVISE=0 关。
+    # 9:27 对开盘档订单补竞价复核(老链路 auction_fetch 同款时序, 涨停判定
+    # 不早于竞价; 27 分与老链路 9:26 错开, 不同刻打同一竞价取价源)。
+    # 竞价价未就绪每分钟顺延; EILEEN_SHADOW_AUCTION_REVISE=0 关。
     if (_flag("EILEEN_SHADOW_AUCTION_REVISE", "1")
             and "093000" in _STATE.get("done_all", set())
             and _STATE.get("auction_day") != td):
         now_r = datetime.now()
-        if now_r >= now_r.replace(hour=9, minute=26, second=0, microsecond=0):
+        if now_r >= now_r.replace(hour=9, minute=27, second=0, microsecond=0):
             if _auction_revise(engine, td):
                 _STATE["auction_day"] = td
 
