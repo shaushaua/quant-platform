@@ -858,6 +858,50 @@ def test_filter_a_share_drops_bse_limits():
     assert "000001.XSHE" in out and "600000.XSHG" in out and "899050" in out
 
 
+# ── 2026-12-22 freeze 换代竞态: 驱动层重试(不动 vendor) ───────────────
+
+
+def test_shm_retry_survives_busy_then_succeeds():
+    # 09:35 实锤: 采集器写突发下 freeze._header 100µs 重试不够 →
+    # SHM_HEADER_BUSY 杀会话。调用层退避重试两次后成功。
+    from quant_platform.live_engine.minagg_stream import _shm_retry
+
+    calls = []
+
+    def flaky(x, *, k):
+        calls.append(x)
+        if len(calls) < 3:
+            raise RuntimeError("SHM_HEADER_BUSY")
+        return (x, k)
+
+    with mock.patch("quant_platform.live_engine.minagg_stream.time.sleep") as ms:
+        assert _shm_retry(flaky, 7, k="v") == (7, "v")
+    assert calls == [7, 7, 7]
+    assert [c.args[0] for c in ms.call_args_list] == [0.1, 0.2]
+
+
+def test_shm_retry_other_errors_propagate_immediately():
+    from quant_platform.live_engine.minagg_stream import _shm_retry
+
+    def bad():
+        raise RuntimeError("BAD_SHM_HEADER")
+
+    with pytest.raises(RuntimeError, match="BAD_SHM_HEADER"):
+        _shm_retry(bad)
+
+
+def test_shm_retry_exhausted_reraises_last_busy():
+    from quant_platform.live_engine.minagg_stream import _shm_retry
+
+    def always_busy():
+        raise RuntimeError("SHM_HEADER_BUSY")
+
+    with mock.patch("quant_platform.live_engine.minagg_stream.time.sleep") as ms, \
+            pytest.raises(RuntimeError, match="SHM_HEADER_BUSY"):
+        _shm_retry(always_busy, attempts=3)
+    assert len(ms.call_args_list) == 2  # 最后一次不睡直接抛
+
+
 # ── 2026-12-22 影子执行层: ST/流式池过滤 + 三态闸门 + 真实持仓 ────────
 
 

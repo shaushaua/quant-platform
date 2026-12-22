@@ -290,6 +290,25 @@ def _initial_last_stop(first: str, labels, store=None) -> str:
     return "000000"
 
 
+def _shm_retry(fn, *args, attempts: int = 4, base_sleep: float = 0.1, **kwargs):
+    """freeze.record_frozen 的换代竞态重试(调用层, 不改 vendor)。
+
+    包内 _header 一致性重试只有 10×10µs=100µs, 撞上采集器写突发(换代翻转
+    持续 ms 级)就 SHM_HEADER_BUSY, 按契约整个会话终止(2026-12-22 09:35
+    实锤)。record_frozen 在快照原子落盘(put_json)前无任何副作用且幂等 →
+    同参数整次重试安全; 退避预算 0.1+0.2+0.3s << 分钟产出耗时(~15s)。
+    其他 RuntimeError 原样上抛(仍走既有告警退出路径)。"""
+    for i in range(attempts):
+        try:
+            return fn(*args, **kwargs)
+        except RuntimeError as exc:
+            if "SHM_HEADER_BUSY" not in str(exc):
+                raise
+            if i == attempts - 1:
+                raise
+            time.sleep(base_sleep * (i + 1))
+
+
 def main() -> int:
     logging.basicConfig(level=_env("LOG_LEVEL", "INFO"),
                         format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -374,7 +393,7 @@ def main() -> int:
             from freeze import record_frozen
 
             try:
-                record_frozen(store, label, files, counts=counts)
+                _shm_retry(record_frozen, store, label, files, counts=counts)
                 stats = producer.produce(label)
             except BaseException as exc:  # 一个 worker 错即关全会话(契约)
                 _alert("[minagg-stream] 生产失败, 会话终止",
