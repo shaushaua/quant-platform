@@ -1043,6 +1043,80 @@ def test_write_dryrun_orders_and_blocked(shadow, tmp_path):
     assert blk[0]["reason"] == "SUSPENDED_NO_SELL" and blk[0]["code"] == "688311"
 
 
+def test_auction_revise_gates_opening_orders_after_0926(shadow, tmp_path):
+    # 老链路时序: 涨停判定不早于 9:26 竞价。09:15 开盘档 T-1 价无闸(正常),
+    # 9:26 后用引擎竞价取价(与老链路 auction_fetch 同源方法)对开盘单复跑
+    # 涨停闸 → *_auction.csv = 实盘 9:30 会推的开盘单口径。
+    import csv
+
+    import pandas as pd
+
+    svc = mock.MagicMock()
+    svc.status = ("20261223", "ready")
+    tb = pd.DataFrame({"code": ["600519", "600000"], "position": [0.3, 0.3],
+                       "target_volume": [300, 1000], "buy_volume": [300, 1000],
+                       "sell_volume": [0, 0]})
+    tb.attrs["audit"] = {}
+    svc.run_slot.return_value = {"000985": tb, "932000": tb.copy()}
+    eng = _mk_engine("20261223")
+    eng.output_path = str(tmp_path)
+    eng._snapshot_latest_prices = lambda: {}          # 09:15 无行情 → T-1 兜底无闸
+    eng._daily_limit_prices = {"600519": (100.0, 90.0), "600000": (11.0, 9.0)}
+    eng._snapshot_target_prices_from_external = lambda codes: {
+        "600519.XSHG": 100.0, "600000.XSHG": 10.5}    # 竞价价: 600519 一字涨停
+    out = tmp_path / "eileen-shadow"
+    env = _session_env(EILEEN_SHADOW_WORK_DIR=str(out))
+    with mock.patch.object(shadow, "_ensure_service", return_value=(svc, mock.MagicMock())), \
+            mock.patch.object(shadow, "_universe", return_value=pd.DataFrame({"code": ["600519", "600000"]})), \
+            mock.patch.object(shadow, "_fallback_close_prices", return_value=pd.Series({"600519": 98.0, "600000": 10.0})), \
+            mock.patch.object(shadow, "_fallback_limits", return_value={}), \
+            mock.patch.object(shadow, "_alert"), \
+            mock.patch.object(shadow, "_upload_shadow_oss"), \
+            mock.patch.object(shadow, "datetime", _FakeDT(datetime(2026, 12, 23, 9, 15, 30))), \
+            mock.patch.dict(os.environ, env, clear=False):
+        shadow.run_eileen_shadow_tick(eng)             # 09:15 开盘档
+    assert "093000" in shadow._STATE["done_all"]
+    d = out / "products" / "20261223_093000"
+    orig = list(csv.DictReader((d / "dryrun_orders_000985.csv").read_text(encoding="utf-8").splitlines()))
+    assert any(r["code"] == "600519" and r["side"] == "buy" for r in orig)  # 原始单含涨停买
+    # 9:26:30 → 竞价复核
+    with mock.patch.object(shadow, "_ensure_service", return_value=(svc, mock.MagicMock())), \
+            mock.patch.object(shadow, "_alert"), \
+            mock.patch.object(shadow, "datetime", _FakeDT(datetime(2026, 12, 23, 9, 26, 30))), \
+            mock.patch.dict(os.environ, env, clear=False):
+        shadow.run_eileen_shadow_tick(eng)
+    assert shadow._STATE.get("auction_day") == "20261223"
+    blk = list(csv.DictReader((d / "blocked_legs_000985_auction.csv").read_text(encoding="utf-8").splitlines()))
+    assert {r["code"]: r["reason"] for r in blk}.get("600519") == "LIMIT_UP_NO_BUY"
+    arev = list(csv.DictReader((d / "dryrun_orders_000985_auction.csv").read_text(encoding="utf-8").splitlines()))
+    assert not any(r["code"] == "600519" and r["side"] == "buy" for r in arev)
+    assert any(r["code"] == "600000" and r["side"] == "buy" for r in arev)  # 正常腿保留
+
+
+def test_auction_revise_waits_when_prices_missing(shadow, tmp_path):
+    # 竞价价未就绪 → 返回 False 每分钟顺延, 不产 _auction 文件(老链路
+    # "部分缺失 9:30 不过滤直接推"的容忍语义在就绪前不判定)。
+    import pandas as pd
+
+    shadow._STATE.update({"day": "20261223", "done_all": {"093000"},
+                          "open_tables": {"000985": pd.DataFrame({
+                              "code": ["600519"], "position": [0.3],
+                              "target_volume": [300], "buy_volume": [300], "sell_volume": [0]})},
+                          "open_held": {"000985": pd.Series(dtype="float64")}})
+    eng = _mk_engine("20261223")
+    eng.output_path = str(tmp_path)
+    eng._snapshot_target_prices_from_external = lambda codes: {}
+    eng._snapshot_latest_prices = lambda: {}
+    eng._daily_limit_prices = {"600519": (100.0, 90.0)}
+    with mock.patch.object(shadow, "_alert"), \
+            mock.patch.object(shadow, "datetime", _FakeDT(datetime(2026, 12, 23, 9, 26, 30))), \
+            mock.patch.dict(os.environ, _session_env(
+                EILEEN_SHADOW_WORK_DIR=str(tmp_path / "eileen-shadow")), clear=False):
+        assert shadow._auction_revise(eng, "20261223") is False
+    assert not (tmp_path / "eileen-shadow" / "products" / "20261223_093000"
+                / "dryrun_orders_000985_auction.csv").exists()
+
+
 def test_shadow_tick_real_holdings_and_gate_integration(shadow, tmp_path):
     # 明日全链路干跑的主路径: 真实持仓初始化(两产品) + 停牌冻结估值 +
     # 执行闸门 + 干跑订单/被拦腿落盘。全部外部通道 mock。

@@ -472,7 +472,7 @@ def _execution_gate(tb: pd.DataFrame, px: pd.Series, limits: Dict,
 
 
 def _write_dryrun(out_dir: Path, p: str, tb: pd.DataFrame, blocked: list,
-                  px: pd.Series) -> Dict:
+                  px: pd.Series, suffix: str = "") -> Dict:
     """干跑订单落盘: 过闸腿 = 假如实盘就会下的单; 被拦腿单独成表带原因。
 
     影子链结构性不出单(本模块无任何 push 路径); EILEEN_SHADOW_DRY_RUN
@@ -488,14 +488,62 @@ def _write_dryrun(out_dir: Path, p: str, tb: pd.DataFrame, blocked: list,
         if r["sell_volume"] and r["sell_volume"] > 0:
             rows.append({"code": r["code"], "side": "sell", "volume": float(r["sell_volume"]),
                          "price": float(r["price"]), "amount": float(r["sell_volume"] * r["price"])})
-    (out_dir / f"dryrun_orders_{p}.csv").write_text(
+    (out_dir / f"dryrun_orders_{p}{suffix}.csv").write_text(
         pd.DataFrame(rows, columns=["code", "side", "volume", "price", "amount"]).to_csv(index=False),
         encoding="utf-8")
-    (out_dir / f"blocked_legs_{p}.csv").write_text(
+    (out_dir / f"blocked_legs_{p}{suffix}.csv").write_text(
         pd.DataFrame(blocked, columns=["code", "side", "volume", "price", "reason"]).to_csv(index=False),
         encoding="utf-8")
     from collections import Counter
     return dict(orders=len(rows), blocked=dict(Counter(b["reason"] for b in blocked)))
+
+
+def _auction_revise(engine, td: str) -> bool:
+    """9:26 后对开盘档订单补涨停复核(对齐老链路 auction_fetch 时序)。
+
+    老链路: 9:25 竞价撮合 → 9:26 auction_fetch 用竞价价标记"未持有一字
+    涨停"并剔除(全指还做权重重分配), 9:30 推单前幂等兜底 —— 涨停判定从
+    不发生在竞价前。影子层 09:15 开盘档全 T-1 价无闸(设计如此), 但其
+    dryrun_orders 不是实盘口径; 本函数在竞价价可得后用引擎同一取价方法
+    (_snapshot_target_prices_from_external, 与老链路同源)对 093000 档订单
+    复跑 _execution_gate, 产出 *_auction.csv = 实盘 9:30 会推的开盘单口径。
+    拿不到价的票不拦(老链路同款: 调仓优先, 只告警缺失)。账本不动(虚拟
+    仓位模拟照旧, 09:47 档自然再平衡; 老链路 targets 层的重分配不复刻,
+    订单级闸与 _drop_limit_up_buy_orders 同口径)。
+
+    返回 True = 已复核(或无开盘档产物), False = 竞价价未就绪待下分钟重试。"""
+    tables = _STATE.get("open_tables")
+    held = _STATE.get("open_held")
+    if not tables or not held:
+        return True
+    codes = set()
+    for p in PRODUCTS:
+        if p in tables:
+            codes |= {str(c).split(".")[0].zfill(6) for c in tables[p]["code"].astype(str)}
+    getpx = getattr(engine, "_snapshot_target_prices_from_external", None)
+    px_map = getpx(codes) if callable(getpx) else None
+    if not px_map:
+        px_map = engine._snapshot_latest_prices() or {}
+    if not px_map:
+        logger.info("[eileen-shadow] 竞价复核: 竞价价未就绪(%d 只), 下一分钟重试", len(codes))
+        return False
+    px = _px_series(px_map)
+    limits = getattr(engine, "_daily_limit_prices", None) or {}
+    if not limits:
+        limits = _fallback_limits(td)
+    limits = _filter_a_share(limits)
+    out_dir = _work_dir(engine) / "products" / f"{td}_093000"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lines = [f"{td} 竞价复核(老链路 9:26 同款): 竞价价 {len(px)}/{len(codes)} 只"]
+    for p in PRODUCTS:
+        if p not in tables:
+            continue
+        tb2, blocked = _execution_gate(tables[p], px, limits, held.get(p, pd.Series(dtype="float64")), set())
+        gate = _write_dryrun(out_dir, p, tb2, blocked, px, suffix="_auction")
+        lines.append(f"{p}: 订单{gate['orders']}笔 拦{sum(gate['blocked'].values())}腿{gate['blocked']}")
+    logger.info("[eileen-shadow] %s", "; ".join(lines))
+    _alert("[eileen-shadow] " + td + " 开盘单竞价复核", "\n".join(lines))
+    return True
 
 
 def _init_real_accounts(engine, td: str, label: str, accts: Dict) -> None:
@@ -659,6 +707,16 @@ def run_eileen_shadow_tick(engine) -> None:
         logger.error("[eileen-shadow] 服务启动失败: %s", exc, exc_info=True)
         return
 
+    # 9:26 后对开盘档订单补竞价复核(老链路 auction_fetch 同款时序, 涨停判定
+    # 不早于竞价)。竞价价未就绪每分钟顺延; EILEEN_SHADOW_AUCTION_REVISE=0 关。
+    if (_flag("EILEEN_SHADOW_AUCTION_REVISE", "1")
+            and "093000" in _STATE.get("done_all", set())
+            and _STATE.get("auction_day") != td):
+        now_r = datetime.now()
+        if now_r >= now_r.replace(hour=9, minute=26, second=0, microsecond=0):
+            if _auction_revise(engine, td):
+                _STATE["auction_day"] = td
+
     from datetime import timedelta
 
     label = None
@@ -752,9 +810,11 @@ def run_eileen_shadow_tick(engine) -> None:
         summary_accts = {}
         out_clock_dir = _work_dir(engine) / "products" / f"{td}_{label}"
         out_clock_dir.mkdir(parents=True, exist_ok=True)
+        held_open: Dict = {}
         for p in PRODUCTS:
             tb = tables[p]
             audit = dict(tb.attrs.get("audit") or {})
+            held_open[p] = accts[p].vol.copy()   # 开盘复核的"未持有"基准(apply 前)
             blocked: list = []
             if len(snap_px):
                 tb, blocked = _execution_gate(tb, px, limits, accts[p].vol, frozen)
@@ -782,6 +842,9 @@ def run_eileen_shadow_tick(engine) -> None:
                         "dry_run": _flag("EILEEN_SHADOW_DRY_RUN", "1"),
                         "accounts": summary_accts},
                        ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+        if label == "093000":
+            # 开盘档原始表 + apply 前持仓留存, 供 9:26 竞价复核(_auction_revise)
+            _STATE["open_tables"], _STATE["open_held"] = tables, held_open
         _alert("[eileen-shadow] " + td + " " + label, "\n".join(lines))
         _upload_shadow_oss(out_clock_dir, td, label)
     except Exception as exc:
