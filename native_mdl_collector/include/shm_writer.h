@@ -50,6 +50,11 @@ public:
 private:
     void open_or_create();
     void close_mapping();
+    void open_cuts();
+    void mark_cuts();
+    std::uint64_t* cuts_{nullptr};
+    unsigned next_cut_{0};
+    std::int64_t first_cut_ns_{0}, next_ns_{0};
 
     std::string path_;
     DataKind kind_;

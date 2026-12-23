@@ -4768,7 +4768,26 @@ class NativeEngine:
         if output_path:
             output_path.mkdir(parents=True, exist_ok=True)
             out_file = output_path / f"{date_str}_{label}.csv"
-            compact_df.to_csv(out_file, index=False)
+            if (os.environ.get("MINAGG_STREAM_ENABLED") == "1" and
+                    str(label) in ("094500", "103000", "113000", "133000", "145000")):
+                import tempfile
+                with tempfile.NamedTemporaryFile(dir=output_path, delete=False) as tmp:
+                    temp = Path(tmp.name)
+                try:
+                    compact_df.to_csv(temp, index=False)
+                    os.replace(temp, out_file)
+                    # A missing marker must block the shadow reader only.
+                    try:
+                        with out_file.open("rb") as src:
+                            digest = hashlib.file_digest(src, "sha256").hexdigest()
+                        temp.write_text(json.dumps({"sha256":digest, "rows":len(compact_df)}))
+                        os.replace(temp, out_file.with_suffix(".csv.ready"))
+                    except Exception:
+                        logger.exception("minagg: cannot publish CSV completion marker %s", out_file)
+                finally:
+                    temp.unlink(missing_ok=True)
+            else:
+                compact_df.to_csv(out_file, index=False)
             logger.info("[%s] wrote %s", log_tag, out_file)
         _upload_to_oss(
             compact_df, date_str, label,

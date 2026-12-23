@@ -142,12 +142,7 @@ def _pool_codes(day: str):
 
 
 def _committed_rows(f, h) -> int:
-    """剥掉"行数已计但数据未落地"的尾部行(2026-12-18 竞态实锤: 增量行 Time 读 0)。
-
-    采集器先加 row_count 后写数据 —— 只读最后一行 Time(8B pread), 为 0 即未
-    可见, 最多剥 8 行。只少不多: 被剥行下个标签自然补上(晚馈旧行按自身 Time
-    分桶正确, 补跑路径 15/15 已证), 恰是 freeze 契约的"已提交行数"语义。
-    根治待采集器侧改数据先于计数(另立 C++ 修复)。"""
+    """Legacy tail diagnostic only. Never expand or replace a captured prefix."""
     import struct
 
     from quant_platform.data.native_shm_reader import SHM_HEADER_SIZE
@@ -163,25 +158,81 @@ def _committed_rows(f, h) -> int:
     return n
 
 
-def _boundary_counts(paths, wanted) -> Dict:
-    """+481ms 边界即时读各 shm 文件已提交行数(record_frozen 的 counts 入参)。
+def _boundary_counts(paths, wanted, day, label):
+    """Read the collector's sealed prefix under an even, stable SHM generation."""
+    import struct
+    from quant_platform.data.native_shm_reader import NativeShmHeader, SHM_HEADER_SIZE, COLS_BY_KIND
 
-    只读 64 字节头(+尾部未落地行 8B 复核), 15k 文件一次 <1s;
-    record_frozen 内部还会复核头一致性。"""
-    from quant_platform.data.native_shm_reader import NativeShmHeader, SHM_HEADER_SIZE
-
-    counts: Dict[tuple, list] = {}
-    for key, val in paths.items():
-        if key not in wanted:
-            continue
+    index = int(label[:2])*60 + int(label[2:4]) - 571
+    if not 0 <= index <= 330:
+        raise ValueError("CUT_SLOT " + label)
+    counts, identities = {}, {}
+    from concurrent.futures import ThreadPoolExecutor
+    def read_parts(key):
+        val = paths[key]
         parts = val if isinstance(val, (list, tuple)) else [val]
-        ns = []
+        counts[key], identities[key] = [], []
         for p in parts:
-            with open(p, "rb") as f:
-                head = os.pread(f.fileno(), SHM_HEADER_SIZE, 0)
-                ns.append(_committed_rows(f, NativeShmHeader(head)))
-        counts[key] = ns
-    return counts
+            path = Path(p)
+            cut = path.parent / ".minagg-cuts" / path.name
+            with path.open("rb") as f, cut.open("rb") as c:
+                fd = f.fileno()
+                st = os.fstat(fd)
+                until = time.monotonic() + .05
+                while True:
+                    a = os.pread(fd, SHM_HEADER_SIZE, 0)
+                    h = NativeShmHeader(a)
+                    if not h.generation % 2:
+                        raw = os.pread(c.fileno(), 4096, 0)
+                        if a == os.pread(fd, SHM_HEADER_SIZE, 0):
+                            break
+                    if time.monotonic() >= until:
+                        raise RuntimeError("SHM_HEADER_BUSY " + str(path))
+                    time.sleep(.00005)
+                if (h.kind != key[1] or str(h.trading_day) != day or
+                        h.n_cols != COLS_BY_KIND[h.kind] or h.row_count > h.capacity or
+                        len(raw) != 4096 or struct.unpack_from("<5Q", raw) !=
+                        (0x4d41474743555431, h.trading_day, st.st_dev, st.st_ino, h.row_count)):
+                    raise RuntimeError("CUT_LEDGER_INVALID " + str(path))
+                sealed, = struct.unpack_from("<Q", raw, 8*(5+index))
+                # Open slot: no row has committed at or after this boundary.
+                n = sealed-1 if sealed else h.row_count
+                if n > h.row_count:
+                    raise ValueError("BAD_CUTOFF_COUNT " + str(path))
+                if n:
+                    tail = os.pread(fd, 8, SHM_HEADER_SIZE + (n-1)*h.n_cols*8)
+                    if len(tail) != 8 or not struct.unpack("<d", tail)[0] > 0:
+                        raise ValueError("INVALID_COMMITTED_TAIL " + str(path))
+                counts[key].append(n)
+                identities[key].append((st.st_dev,st.st_ino,h.generation))
+        # A delayed scan can already see the next overflow file. A zero-row
+        # suffix was not part of this minute's input. Do not seal the previous
+        # part as complete until a row from the next part is actually visible.
+        while len(counts[key]) > 1 and counts[key][-1] == 0:
+            counts[key].pop()
+            identities[key].pop()
+        if len(counts[key]) < len(parts):
+            paths[key] = parts[:len(counts[key])]
+
+    def read_key(key):
+        # A newly created mmap can be visible just before its header/ledger.
+        # Retry only this key, always at the same cut. A nonempty invalid
+        # identity, wrong day or invalid prefix is never accepted.
+        for delay in (.01, .03, .08, .16, .32, None):
+            try:
+                return read_parts(key)
+            except (FileNotFoundError, ValueError, RuntimeError) as exc:
+                transient = isinstance(exc, FileNotFoundError) or str(exc).startswith(
+                    ("header too small:", "bad magic: 0x0000000000000000",
+                     "unsupported version: 0", "CUT_LEDGER_INVALID "))
+                if not transient or delay is None:
+                    raise
+                time.sleep(delay)
+    # Independent file descriptors; the ledger fixes each count before I/O starts.
+    with ThreadPoolExecutor(max_workers=12, thread_name_prefix="cut-read") as pool:
+        for _ in pool.map(read_key, wanted):
+            pass
+    return counts, identities
 
 
 def _scan_pool_files(shm_dir: str) -> Dict:
@@ -202,13 +253,12 @@ def _scan_pool_files(shm_dir: str) -> Dict:
     return out
 
 
-def _boundary_snapshot(shm_dir: str, wanted_codes) -> tuple:
+def _boundary_snapshot(shm_dir: str, wanted_codes, day, label) -> tuple:
     """边界时刻取完整文件集 + 各文件已提交行数。
 
     开盘换档/部件滚动会造成毫秒级文件瞬失(2026-12-18 09:31:00.5 实锤:
     000001.SZ tick 扫描缺失 → freeze KeyError → 按契约全会话终止)。
-    有界重扫等待补齐(10 次 × ~50ms, 远小于分钟预算); 仍缺则原样返回,
-    由 record_frozen 按契约报错终结会话。"""
+    有界重扫等待补齐(10 次 × ~50ms, 远小于分钟预算); 仍缺则记录缺少的分片并拒绝冻结。"""
     from quant_platform.data.native_shm_reader import KIND_DEAL, KIND_ORDER, KIND_TICK
 
     wanted = {(c, k) for c in wanted_codes for k in (KIND_TICK, KIND_ORDER, KIND_DEAL)}
@@ -218,10 +268,12 @@ def _boundary_snapshot(shm_dir: str, wanted_codes) -> tuple:
             break
         time.sleep(0.05)
         files = _scan_pool_files(shm_dir)
+    if not wanted <= files.keys():
+        raise RuntimeError("MISSING_SHM_PART " + repr(sorted(wanted - files.keys())[:5]))
     # counts 键必须是 (code,kind) 元组 —— 2026-12-18 双实锤(09:31 生产 + pod 内
     # 实时路径): 传裸代码字符串集合给 _boundary_counts, `key not in wanted` 永假,
     # counts 恒空 → freeze 秒 KeyError。补跑路径(推导计数, 元组键)15/15 全绿对照。
-    return files, _boundary_counts(files, wanted)
+    return (files, *_boundary_counts(files, wanted, day, label))
 
 
 def _publish_v2_window(store, labels, live_root: Path, day: str, start: str, stop: str) -> None:
@@ -267,7 +319,7 @@ def pa_concat(tables):
     return pa.concat_tables(tables)
 
 
-def _publish_v1_snapshot(day: str, snap: str, live_root: Path) -> None:
+def _publish_v1_snapshot(day: str, snap: str, live_root: Path, *, cancel=None) -> None:
     """引擎分钟 F_ 产出 → eileen v1 快照 parquet(TradingDay/Time/ID_QI + F_ 列)。
 
     引擎在 snap+~2s 写 {td}_{snap}.csv; 最多等 90s, 缺失告警跳过。"""
@@ -275,14 +327,28 @@ def _publish_v1_snapshot(day: str, snap: str, live_root: Path) -> None:
     # 40s 不够 14:50 档: 该分钟引擎日频计算(145000_daily)+分钟+position 三线
     # 叠加, 分钟 CSV 实测拖到 +70s 落盘, 40s 等待以十几秒之差错过 → v1 缺失
     # → 14:52 档位必挂(2026-12-21 实锤)。90s 仍在 1450 档位触发(snap+120s)前收口。
-    deadline = time.time() + 90
-    while not src.is_file() and time.time() < deadline:
-        time.sleep(1.0)
-    if not src.is_file():
-        _alert("[minagg-stream] v1 快照缺失", f"{day} {snap}: 引擎分钟产出未落盘 {src}")
-        return
-    df = pd.read_csv(src)
+    # The writer publishes a completion marker for the exact CSV bytes.
+    import hashlib
+    marker = src.with_suffix(".csv.ready")
+    deadline = time.monotonic() + 90
+    while True:
+        if cancel is not None and cancel.is_set():
+            return
+        if marker.is_file() and src.is_file():
+            meta = json.loads(marker.read_bytes())
+            with src.open("rb") as fd:
+                if hashlib.file_digest(fd,"sha256").hexdigest() == meta["sha256"]:
+                    fd.seek(0)
+                    df = pd.read_csv(fd)
+                    if not len(df) or len(df) != meta["rows"]:
+                        raise ValueError("V1_INCOMPLETE " + snap)
+                    break
+        if time.monotonic() >= deadline:
+            raise RuntimeError("V1_SOURCE_NOT_READY " + str(src))
+        time.sleep(.25)
     df["ID_QI"] = df["ID_QI"].astype(str).str.split(".").str[0].str.zfill(6)
+    if not df["ID_QI"].is_unique:
+        raise ValueError("V1_DUPLICATE_ID " + snap)
     df["TradingDay"] = int(day)
     df["Time"] = int(snap[:4])
     out_dir = live_root / day / "v1"
@@ -295,15 +361,7 @@ def _publish_v1_snapshot(day: str, snap: str, live_root: Path) -> None:
 
 
 def _initial_last_stop(first: str, labels, store=None) -> str:
-    """本会话首个窗口起点 = 磁盘上已有分钟文件的最近档位(前一会话所产)。
-
-    正常早启动(无任何档位分钟): "000000", 全天窗口完整 —— 行为与旧版一致。
-    盘中重启: 旧版锚定"本会话首产分钟"(如 101000), 会发布 101000_103000
-    这类错名窗口 —— 会话侧按 {前档}_{档} 约定永远找不到 094500_103000
-    (2026-12-22 10:32 实锤, 当时靠看门狗重命名纠正)。改为锚定 store 里已
-    存在的最近档位分钟: 文件名协议不破; 重启死窗口期间缺的中间分钟由诚实
-    补数(Time 计数回填)补齐后窗口才发布, 补不齐就持续告警 —— 名字永远
-    正确。极早重启(有早间分钟但尚无任何档位)仍从 000000 起。"""
+    """Legacy minute-file query. Never used as the publication cursor in RC6."""
     if store is None:
         return "000000"
     for s in reversed(SNAP_STOPS):
@@ -313,18 +371,12 @@ def _initial_last_stop(first: str, labels, store=None) -> str:
 
 
 def _shm_retry(fn, *args, attempts: int = 4, base_sleep: float = 0.1, **kwargs):
-    """freeze.record_frozen 的换代竞态重试(调用层, 不改 vendor)。
-
-    包内 _header 一致性重试只有 10×10µs=100µs, 撞上采集器写突发(换代翻转
-    持续 ms 级)就 SHM_HEADER_BUSY, 按契约整个会话终止(2026-12-22 09:35
-    实锤)。record_frozen 在快照原子落盘(put_json)前无任何副作用且幂等 →
-    同参数整次重试安全; 退避预算 0.1+0.2+0.3s << 分钟产出耗时(~15s)。
-    其他 RuntimeError 原样上抛(仍走既有告警退出路径)。"""
+    """Retry transient header reads with the same cutoff. Never take later counts."""
     for i in range(attempts):
         try:
             return fn(*args, **kwargs)
         except RuntimeError as exc:
-            if "SHM_HEADER_BUSY" not in str(exc):
+            if not str(exc).startswith(("SHM_HEADER_BUSY", "MISSING_SHM_PART")):
                 raise
             if i == attempts - 1:
                 raise
@@ -349,7 +401,7 @@ def _set_pdeathsig() -> bool:
 
 
 def _install_worker_pdeathsig() -> None:
-    """vendor worker(fork 模式, dev 节点重放实测)的内核级父子绑定。
+    """For fork-based tooling only. The RC6 producer uses spawn.
 
     12-23 僵尸群 = kill -9 驱动主进程后 40 个 fork worker 存活抢 shm。
     fork 子进程不重导入本模块(模块级武装无效), patch multiprocessing
@@ -368,15 +420,16 @@ def _install_worker_pdeathsig() -> None:
 
 
 def _arm_spawn_pdeathsig() -> bool:
-    """spawn 语义下本进程若为 spawn 子进程, 直接武装(兼容 backfill 脚本)。"""
-    try:
-        from multiprocessing.spawn import get_parent_process
-
-        if get_parent_process() is None:
-            return False  # 主进程: 不绑定
-        return _set_pdeathsig()
-    except Exception:
+    """CLI spawn replays the main module before parent_process() is available."""
+    if __name__ != "__mp_main__" or sys.platform != "linux":
         return False
+    expected = os.environ.get("_MINAGG_OWNER_PID")
+    if not expected:
+        return False
+    if not _set_pdeathsig() or str(os.getppid()) != expected:
+        raise RuntimeError(f"MINAGG_PARENT_BIND_FAILED pid={os.getpid()} "
+                           f"expected={expected} actual={os.getppid()}")
+    return True
 
 
 def _kill_group_peers() -> int:
@@ -444,7 +497,7 @@ def _acquire_instance_lock(root: Path):
     return fd
 
 
-# 模块级武装: fork/spawn worker 全覆盖(bootstrap patch) + spawn 自身直武装
+# fork hook and CLI spawn entry are separate paths.
 _install_worker_pdeathsig()
 _arm_spawn_pdeathsig()
 
@@ -471,7 +524,10 @@ def _main_session() -> int:
         os.setsid()
     except OSError:
         pass  # 已是会话组长(如被重启脚本 setsid 过)
+    if os.getsid(0) != os.getpid() or os.getpgrp() != os.getpid():
+        raise RuntimeError("MINAGG_SESSION_NOT_ISOLATED")
     _install_exit_reaper()
+    os.environ["_MINAGG_OWNER_PID"] = str(os.getpid())
 
     # 单实例: 已有驱动在跑就拒绝启动(flock 随进程死亡自动释放)
     lock_fd = _acquire_instance_lock(root)
@@ -500,93 +556,192 @@ def _main_session() -> int:
     from minute_store import LABELS, MinuteStore  # noqa: E402  (bundle 目录)
     from quant_platform.data.native_shm_reader import KIND_DEAL, KIND_ORDER, KIND_TICK
 
-    pool, pool_day = _pool_codes(day)
-    logger.info("[minagg-stream] %s 启动: 池 %d 只(基于 %s daily_basic), workers=%d",
-                day, len(pool), pool_day, workers)
-
-    # 首个可生产分钟: 启动晚于当分钟的从下一分钟开始(严禁事后行数重建可见性)
+    # Reuse the immutable session locally. No new pool lookup or fresh SHM
+    # intersection is allowed to change membership during recovery.
+    recovering = (root / day / "universe.json").is_file()
+    if recovering:
+        store = MinuteStore(str(root), day, None)
+        logger.info("[minagg-stream] resume %s stocks=%d", day, len(store.codes))
+    else:
+        pool, pool_day = _pool_codes(day)
+        logger.info("[minagg-stream] %s stocks=%d pool_day=%s workers=%d",
+                    day, len(pool), pool_day, workers)
     now = _now()
     due = [l for l in LABELS if _stamp(day, l) + pd.Timedelta(milliseconds=481) > now]
-    if not due:
-        logger.info("[minagg-stream] 今日无剩余可生产分钟(已过 %s), 退出", LABELS[-1])
-        return 0
-    first = due[0]
-
-    # 等到首分钟边界(+481ms, RC2 契约: counts 冻结时刻=可见性严格上界)并裁池
-    target = _stamp(day, first) + pd.Timedelta(milliseconds=481)
-    while True:
-        wait = (target - _now()).total_seconds()
-        if wait <= 0:
-            break
-        time.sleep(min(wait, 5.0))
-    files = _scan_pool_files(shm_dir)
-    have = {c for (c, k) in files if k == KIND_TICK}
-    wanted_kinds = (KIND_TICK, KIND_ORDER, KIND_DEAL)
-    codes = [c for c in pool if c in have and
-             all((c, k) in files for k in wanted_kinds)]
-    dropped = len(pool) - len(codes)
-    if dropped:
-        logger.warning("[minagg-stream] 池裁剪: %d -> %d(缺 shm 文件 %d 只)",
-                       len(pool), len(codes), dropped)
-    if not codes:
-        _alert("[minagg-stream] 无票可产", f"{day}: shm 扫描与池交集为空")
-        return 1
-
-    root.mkdir(parents=True, exist_ok=True)
-    live_root.mkdir(parents=True, exist_ok=True)
-    # 当日已存在会话(盘中进程崩溃后重启): 沿用已冻结宇宙。universe.json 是
-    # 当日不可变文件, 重启时重新裁池(此刻 shm 覆盖面与早盘不同)会撞
-    # IMMUTABLE_INPUT_CONFLICT(2026-12-21 实锤); 传 None 即恢复模式。
-    if (Path(root) / day / "universe.json").is_file():
-        store = MinuteStore(str(root), day, None)
-        logger.info("[minagg-stream] 恢复当日会话: 沿用 universe.json, 宇宙 %d 只",
-                    len(store.codes))
+    first = due[0] if due else None
+    history = LABELS[:LABELS.index(first)] if first else LABELS
+    pending = []
+    if recovering:
+        for l in history:
+            if store.file(l).exists():
+                continue
+            if (root/day/"snapshots"/(l+".json")).is_file():
+                pending.append(l)
+            elif (root/day/"capturing"/(l+".json")).is_file():
+                pending.append(l)
+        logger.info("[minagg-stream] resume pending=%s next=%s", pending, first)
     else:
+        if not due:
+            logger.info("[minagg-stream] no remaining labels")
+            return 0
+        # 等到首分钟边界(+481ms, RC2 契约: counts 冻结时刻=可见性严格上界)并裁池
+        target = _stamp(day, first) + pd.Timedelta(milliseconds=481)
+        while True:
+            wait = (target - _now()).total_seconds()
+            if wait <= 0:
+                break
+            time.sleep(min(wait, 5.0))
+        files = _scan_pool_files(shm_dir)
+        have = {c for (c, k) in files if k == KIND_TICK}
+        wanted_kinds = (KIND_TICK, KIND_ORDER, KIND_DEAL)
+        codes = [c for c in pool if c in have and
+                 all((c, k) in files for k in wanted_kinds)]
+        dropped = len(pool) - len(codes)
+        if dropped:
+            logger.warning("[minagg-stream] 池裁剪: %d -> %d(缺 shm 文件 %d 只)",
+                           len(pool), len(codes), dropped)
+        if not codes:
+            _alert("[minagg-stream] 无票可产", f"{day}: shm 扫描与池交集为空")
+            return 1
+
         store = MinuteStore(str(root), day, codes)
+    live_root.mkdir(parents=True, exist_ok=True)
 
     from stream_producer import Producer  # noqa: E402
 
-    last_stop = _initial_last_stop(first, LABELS, store)
-    if last_stop != "000000":
-        logger.warning("[minagg-stream] 盘中启动恢复: 首产分钟 %s, 窗口自 %s 起发"
-                       "(缺的中间分钟待补数后才能发布)", first, last_stop)
-    with Producer(store, workers=workers) as producer:
-        for label in LABELS[LABELS.index(first):]:
-            if _paused():
-                logger.info("[minagg-stream] 暂停开关生效, 跳过 %s", label)
-                continue
-            boundary = _stamp(day, label) + pd.Timedelta(milliseconds=481)
-            while True:
-                wait = (boundary - _now()).total_seconds()
-                if wait <= 0:
-                    break
-                time.sleep(min(wait, 2.0))
-            t0 = time.monotonic()
-            files, counts = _boundary_snapshot(shm_dir, set(store.codes))
-            from freeze import record_frozen
+    from concurrent.futures import ThreadPoolExecutor
+    from queue import Queue
+    from threading import Event, Thread
+    from freeze import record_frozen
+    from minute_store import put_json
 
-            try:
-                _shm_retry(record_frozen, store, label, files, counts=counts)
+    # Dedicated capture is independent of process startup, compute and both publishers.
+    # Only immutable snapshots go into the queue, never references to the live reader.
+    events, stopped = Queue(), Event()
+    failures = []
+    cancel_publish = Event()
+    def capture():
+        try:
+            for label in [*pending, *due]:
+                if stopped.is_set():
+                    return
+                replay = label in pending
+                if replay and (root/day/"snapshots"/(label+".json")).is_file():
+                    logger.info("[minagg-stream] %s stage=resume_frozen", label)
+                    events.put(("ready", label))
+                    continue
+                boundary = _stamp(day, label) + pd.Timedelta(milliseconds=481)
+                while not stopped.is_set():
+                    wait = (boundary - _now()).total_seconds()
+                    if wait <= 0:
+                        break
+                    stopped.wait(min(wait, 2.0))
+                if stopped.is_set():
+                    return
+                if not replay and _paused():
+                    logger.warning("[minagg-stream] PAUSED label=%s", label)
+                    events.put(("skip", label))
+                    continue
+                logger.info("[minagg-stream] pid=%d label=%s stage=boundary", os.getpid(), label)
+                # If interrupted before the immutable snapshot is linked, only
+                # an explicitly started, unpaused cut can be retried on restart.
+                if not replay:
+                    put_json(root/day/"capturing"/(label+".json"), {"day":day,"label":label})
+                files, counts, ids = _shm_retry(
+                    _boundary_snapshot, shm_dir, set(store.codes), day, label)
+                logger.info("[minagg-stream] label=%s stage=freeze", label)
+                _shm_retry(record_frozen, store, label, files, counts=counts, identities=ids)
+                logger.info("[minagg-stream] label=%s stage=frozen lag=%.3fs",
+                            label, (_now()-boundary).total_seconds())
+                events.put(("ready", label))
+        except BaseException as exc:
+            logger.exception("[minagg-stream] capture failed day=%s label=%s", day, label)
+            events.put(("error", (label,exc)))
+        finally:
+            events.put(("end", None))
+
+    def publish(kind, label):
+        try:
+            if kind == "v1":
+                final = live_root / day / kind / f"{label}.parquet"
+                if not final.is_file():
+                    _publish_v1_snapshot(day, label, live_root, cancel=cancel_publish)
+            else:
+                i = SNAP_STOPS.index(label)
+                start = SNAP_STOPS[i-1] if i else "000000"
+                final = live_root / day / kind / f"{start}_{label}.parquet"
+                if not final.is_file():
+                    _publish_v2_window(store, LABELS, live_root, day, start, label)
+            if not final.is_file():
+                raise RuntimeError(f"WINDOW_NOT_PUBLISHED {final}")
+        except Exception as exc:
+            failures.append((kind,label))
+            logger.exception("[minagg-stream] %s window failed %s", kind, label)
+            _alert("[minagg-stream] 窗口发布失败", f"{day} {kind} {label}: {exc!s}"[:256])
+
+    producer = None
+    children = ()
+    skipped = []
+    reader = Thread(target=capture, name="minagg-freeze", daemon=True)
+    reader.start()
+    with ThreadPoolExecutor(1, thread_name_prefix="v1") as v1, \
+            ThreadPoolExecutor(1, thread_name_prefix="v2") as v2:
+        try:
+            # A minute file alone is not evidence of publication. Recheck actual artifacts.
+            previous = None
+            for snap in SNAP_STOPS:
+                if snap in history and snap not in pending and store.file(snap).is_file():
+                    v2.submit(publish, "v2", snap)
+                    v1.submit(publish, "v1", snap)
+            while True:
+                kind, value = events.get()
+                if kind == "end":
+                    break
+                if kind == "error":
+                    label, exc = value
+                    raise exc
+                label = value
+                if kind == "skip":
+                    skipped.append(label)
+                    if producer is not None:
+                        producer.close()
+                        producer = None
+                        children = ()
+                    continue
+                if producer is not None and LABELS.index(label) != LABELS.index(previous)+1:
+                    producer.close()
+                    producer = None
+                    children = ()
+                if label in SNAP_STOPS:
+                    v1.submit(publish, "v1", label)
+                if producer is None:
+                    producer = Producer(store, workers=workers)
+                    children = tuple(producer.workers)
+                    logger.info("[minagg-stream] pid=%d bundle=%s workers=%s", os.getpid(),
+                                sys.modules[Producer.__module__].__file__, [w.pid for w in children])
+                logger.info("[minagg-stream] label=%s stage=produce backlog=%d", label, events.qsize())
                 stats = producer.produce(label)
-            except BaseException as exc:  # 一个 worker 错即关全会话(契约)
-                _alert("[minagg-stream] 生产失败, 会话终止",
-                       f"{day} {label}: {type(exc).__name__}: {str(exc)[:200]} —— "
-                       f"eileen 盘中档将无 v2 增量; 老链路不受影响")
-                logger.exception("[minagg-stream] produce %s 失败", label)
-                return 1
-            logger.info("[minagg-stream] %s 产出 %.1fs: %s", label,
-                        time.monotonic() - t0,
-                        {k: stats[k] for k in ("workers", "seconds", "compute") if k in stats}
-                        if isinstance(stats, dict) else stats)
-            if label in SNAP_STOPS:
-                try:
-                    _publish_v2_window(store, LABELS, live_root, day, last_stop, label)
-                    _publish_v1_snapshot(day, label, live_root)
-                    last_stop = label
-                except BaseException as exc:
-                    _alert("[minagg-stream] 窗口发布失败",
-                           f"{day} {label}: {type(exc).__name__}: {str(exc)[:200]}")
-                    logger.exception("[minagg-stream] 窗口发布 %s 失败", label)
+                previous = label
+                logger.info("[minagg-stream] %s 产出 %.3fs workers=%s compute=%.3fs",
+                            label, stats["seconds"],stats["workers"],stats["compute"])
+                if label in SNAP_STOPS:
+                    v2.submit(publish, "v2", label)
+        except BaseException as exc:
+            logger.exception("[minagg-stream] pid=%d label=%s worker_status=%s",
+                             os.getpid(), locals().get("label",first),
+                             [(w.pid,w.exitcode) for w in children])
+            stopped.set()
+            cancel_publish.set()
+            _alert("[minagg-stream] 生产失败", f"{day}: {exc!s}"[:256])
+            return 1
+        finally:
+            stopped.set()
+            if producer is not None:
+                producer.close()
+            reader.join(timeout=2)
+    if failures or skipped:
+        logger.warning("[minagg-stream] %s partial skipped=%s failed_windows=%s", day, skipped, failures)
+        return 1 if failures else 0
     logger.info("[minagg-stream] %s 全天完成", day)
     return 0
 
@@ -596,7 +751,8 @@ def main() -> int:
     try:
         rc = _main_session()
     except BaseException:
-        _kill_group_peers()
+        if os.getsid(0) == os.getpid() == os.getpgrp():
+            _kill_group_peers()
         raise
     reaped = _kill_group_peers()
     if reaped:
@@ -605,4 +761,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    owner = os.environ.pop("_MINAGG_LAUNCHER_PID", None)
+    if owner and sys.platform == "linux":
+        if not _set_pdeathsig() or str(os.getppid()) != owner:
+            raise RuntimeError("MINAGG_LAUNCHER_GONE")
     raise SystemExit(main())

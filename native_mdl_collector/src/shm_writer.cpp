@@ -10,6 +10,8 @@
 #include <filesystem>
 #include <iostream>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 
 namespace quant::native_mdl {
 
@@ -39,6 +41,7 @@ StockMmap::StockMmap(const std::string& path, DataKind kind,
     : path_(path), kind_(kind), capacity_(capacity), n_cols_(n_cols),
       trading_day_(trading_day), row_count_(0) {
     open_or_create();
+    open_cuts();
 }
 
 StockMmap::~StockMmap() {
@@ -123,7 +126,72 @@ void StockMmap::open_or_create() {
     row_count_ = 0;
 }
 
+// Published by the same writer and generation as the data row. No change to
+// the 64 byte SHM header, row layout, or the collector's non-stream mode.
+static constexpr std::uint64_t cut_magic = 0x4d41474743555431ULL;
+static constexpr std::size_t cut_bytes = 4096;
+static constexpr unsigned cut_slots = 331; // 09:31 through 15:01, including lunch
+void StockMmap::open_cuts() {
+    const char* enabled = std::getenv("MINAGG_STREAM_ENABLED");
+    if (!base_ || !enabled || std::strcmp(enabled, "1") || !trading_day_) return;
+    namespace fs = std::filesystem;
+    struct stat st{};
+    const auto dir = fs::path(path_).parent_path() / ".minagg-cuts";
+    const auto file = dir / fs::path(path_).filename();
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    auto fail = [&] { std::cerr << "[minagg] CUTS_UNAVAILABLE " << file << "\n"; };
+    if (ec || ::fstat(fd_, &st)) { fail(); return; }
+    const int fd = ::open(file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd < 0) { fail(); return; }
+    if (::ftruncate(fd, cut_bytes) || ::posix_fallocate(fd, 0, cut_bytes)) { ::close(fd); fail(); return; }
+    auto p = ::mmap(nullptr, cut_bytes, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (p == MAP_FAILED) { fail(); return; }
+    cuts_ = static_cast<std::uint64_t*>(p);
+    std::tm t{};
+    t.tm_year = trading_day_/10000-1900;
+    t.tm_mon = trading_day_/100%100-1;
+    t.tm_mday = trading_day_%100;
+    // Exchange local time (UTC+8).
+    t.tm_hour = 1; t.tm_min = 31;
+    first_cut_ns_ = std::int64_t(::timegm(&t))*1000000000LL + 481000000LL;
+    if (!row_count_) {
+        std::memset(p, 0, cut_bytes);
+        cuts_[1] = trading_day_; cuts_[2] = st.st_dev; cuts_[3] = st.st_ino;
+        atomic_store_u64(cuts_, cut_magic);
+    } else if (atomic_load_u64(cuts_) != cut_magic || cuts_[1] != trading_day_ ||
+               cuts_[2] != st.st_dev || cuts_[3] != st.st_ino ||
+               cuts_[4] != row_count_) {
+        // An old/incomplete ledger must never masquerade as an exact prefix.
+        atomic_store_u64(cuts_, 0);
+        fail(); return;
+    }
+    while (next_cut_ < cut_slots && cuts_[5+next_cut_]) ++next_cut_;
+    next_ns_ = first_cut_ns_ + next_cut_*60000000000LL;
+}
+
+void StockMmap::mark_cuts() {
+    if (!cuts_) return;
+    if (next_cut_ >= cut_slots) { cuts_[4] = row_count_; return; }
+    timespec ts{};
+    if (::clock_gettime(CLOCK_REALTIME, &ts)) {
+        atomic_store_u64(cuts_, 0);
+        return;
+    }
+    const std::int64_t now = std::int64_t(ts.tv_sec)*1000000000LL + ts.tv_nsec;
+    // The first commit at/after each boundary seals the preceding count.
+    // Encode count + 1 so that a zero-row prefix is distinguishable from open.
+    while (next_cut_ < cut_slots && now >= next_ns_) {
+        cuts_[5+next_cut_] = row_count_;
+        ++next_cut_;
+        next_ns_ += 60000000000LL;
+    }
+    cuts_[4] = row_count_;
+}
+
 void StockMmap::close_mapping() {
+    if (cuts_) { ::munmap(cuts_, cut_bytes); cuts_ = nullptr; }
     if (base_) {
         ::munmap(base_, file_size_);
         base_ = nullptr;
@@ -156,6 +224,7 @@ bool StockMmap::append(const double* row) {
     // Update row count
     row_count_++;
     hdr->row_count = row_count_;
+    if (cuts_) mark_cuts();
 
     // Generation: even = committed
     atomic_add_u64(&hdr->generation, 1);

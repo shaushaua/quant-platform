@@ -1,0 +1,82 @@
+{
+  "day": "20240102",
+  "event_data_through_label": "144300",
+  "simulated_clock": true,
+  "production_image": false,
+  "session_recovery": {
+    "stocks": 80,
+    "workers": 40,
+    "labels": 241,
+    "rows": 19280,
+    "columns": 326,
+    "cells": 6285280,
+    "nulls": 1265932,
+    "finite": 5019348,
+    "nan_non_null": 0,
+    "infinity": 0,
+    "minute_file_mismatches": 0,
+    "duplicate_keys": 0,
+    "minute_files_sha256_in_order": "2c7124adc5e2684d8fe4baa8f03d799f6ed9685c02a98df3ab0276d18ce8734e",
+    "windows": [
+      {
+        "start": "000000",
+        "stop": "094500",
+        "v1_rows": 80,
+        "v2_rows": 1120,
+        "v2_cols": 150
+      },
+      {
+        "start": "094500",
+        "stop": "103000",
+        "v1_rows": 80,
+        "v2_rows": 3600,
+        "v2_cols": 150
+      },
+      {
+        "start": "103000",
+        "stop": "113000",
+        "v1_rows": 80,
+        "v2_rows": 4800,
+        "v2_cols": 150
+      },
+      {
+        "start": "113000",
+        "stop": "133000",
+        "v1_rows": 80,
+        "v2_rows": 2400,
+        "v2_cols": 150
+      },
+      {
+        "start": "133000",
+        "stop": "145000",
+        "v1_rows": 80,
+        "v2_rows": 6400,
+        "v2_cols": 150
+      }
+    ]
+  },
+  "afternoon": {
+    "stocks": 512,
+    "workers": 40,
+    "labels": 5,
+    "rows": 2560,
+    "columns": 326,
+    "cells": 834560,
+    "nulls": 110658,
+    "finite": 723902,
+    "nan_non_null": 0,
+    "infinity": 0,
+    "minute_file_mismatches": 0,
+    "duplicate_keys": 0,
+    "minute_files_sha256_in_order": "2bec1182abec6d12c78b9c764647accfa6858b43c889a05219454fda84db3f59",
+    "windows": [
+      {
+        "start": "000000",
+        "stop": "144300",
+        "v1_rows": 512,
+        "v2_rows": 2048,
+        "v2_cols": 150
+      }
+    ]
+  }
+}
