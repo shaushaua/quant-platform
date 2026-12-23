@@ -1,0 +1,115 @@
+# RC5 + 防僵尸 + 让位 验证 pod — 12c24g dev 节点, 收盘后验证新镜像。
+#
+# 阶段: ①镜像内容(RC5 钉版/新代码标记) ②镜像内单测 ③驱动启动路径
+# (lock/setsid/nice/信号收割/flock 双实例) ④vendor worker 树 kill -9 防僵尸
+# (验证 PDEATHSIG 的 spawn 假设) ⑤内存采样器。
+# 全部只读/隔离 /tmp, 不碰交易网关写路径。
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rc5-verify
+  namespace: quant
+  labels:
+    app: rc5-verify
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    quant.lianghua.io/dev: "true"
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: dev
+      effect: NoSchedule
+  containers:
+    - name: runner
+      image: 172.24.99.176:5000/quant-platform/combined-engine:latest
+      imagePullPolicy: Always
+      workingDir: /app
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          echo "[pod] rc5 verify env ready, sleeping"
+          sleep 10800
+      resources:
+        limits:
+          cpu: "10"
+          memory: 18Gi
+        requests:
+          cpu: "1"
+          memory: 4Gi
+      env:
+        - name: TZ
+          value: Asia/Shanghai
+        - name: TRADING_DAY
+          value: "20261224"
+        - name: OSS_ENDPOINT
+          valueFrom:
+            secretKeyRef:
+              name: quant-secrets
+              key: OSS_ENDPOINT
+        - name: OSS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: quant-secrets
+              key: OSS_ACCESS_KEY_ID
+        - name: OSS_ACCESS_KEY_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: quant-secrets
+              key: OSS_ACCESS_KEY_SECRET
+        - name: OSS_DATA_BUCKET
+          valueFrom:
+            secretKeyRef:
+              name: quant-secrets
+              key: OSS_DATA_BUCKET
+        - name: MYSQL_HOST
+          valueFrom:
+            secretKeyRef:
+              name: quant-secrets
+              key: MYSQL_HOST
+        - name: MYSQL_PORT
+          valueFrom:
+            secretKeyRef:
+              name: quant-secrets
+              key: MYSQL_PORT
+        - name: MYSQL_USER
+          valueFrom:
+            secretKeyRef:
+              name: quant-secrets
+              key: MYSQL_USER
+        - name: MYSQL_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: quant-secrets
+              key: MYSQL_PASSWORD
+        - name: MYSQL_DATABASE
+          valueFrom:
+            secretKeyRef:
+              name: quant-secrets
+              key: MYSQL_DATABASE
+        - name: MINAGG_STREAM_WORKERS
+          value: "4"
+        - name: MINAGG_STREAM_ROOT
+          value: /tmp/mst
+        - name: EILEEN_LIVE_WINDOWS
+          value: /tmp/mst/live_windows
+        - name: ORDER_GATEWAY_URL
+          value: http://172.24.99.176:8080
+        - name: ORDER_GATEWAY_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: quant-secrets
+              key: ORDER_GATEWAY_TOKEN
+        - name: BROKER_ACCOUNT_ID
+          value: "501000119118"
+        - name: CSI2000_GATEWAY_URL
+          value: http://172.24.99.176:8080/yinhe
+        - name: EILEEN_SHADOW_REAL_HOLDINGS
+          value: "1"
+        - name: EILEEN_SHADOW_WORK_DIR
+          value: /tmp/rehearsal
+        - name: EILEEN_LIVE_WINDOWS
+          value: /tmp/rehearsal/live_windows
+        - name: NATIVE_SHM_DIR
+          value: /tmp/mst/shm
