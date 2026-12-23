@@ -119,10 +119,18 @@ engine_pid=$!
 
 # minagg 流式生产器(交易员 2026-12-17 minagg_stream_v2): 独立进程, 只读 shm,
 # 不持引擎锁。失败只告警退出, 不拖垮引擎; MINAGG_STREAM_ENABLED!=1 完全不启。
+# 只记录退出码, 不自动重启(无看门狗原则, 2026-12-23 教训); 无声退出(如 vendor
+# native exit)至少留下 rc 证据供定位。
 if [ "${MINAGG_STREAM_ENABLED:-0}" = "1" ]; then
     echo "[entrypoint] Starting minagg stream producer..."
-    TRADING_DAY="$(date +%Y%m%d)" python -m quant_platform.live_engine.minagg_stream \
-        >> "${LOG_DIR}/minagg_stream.log" 2>&1 &
+    (
+        TRADING_DAY="$(date +%Y%m%d)" python -m quant_platform.live_engine.minagg_stream \
+            >> "${LOG_DIR}/minagg_stream.log" 2>&1
+        rc=$?
+        echo "[entrypoint] minagg stream producer exited rc=$rc at $(date +%H:%M:%S)" \
+            >> "${LOG_DIR}/minagg_stream.log"
+        exit "$rc"
+    ) &
     stream_pid=$!
     echo "[entrypoint] minagg stream producer started (pid=$stream_pid)"
 fi

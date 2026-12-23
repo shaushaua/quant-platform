@@ -43,6 +43,17 @@ import pandas as pd
 
 logger = logging.getLogger("quant_platform.live_engine.minagg_stream")
 
+# 原生段错误捕获(2026-12-23 14:32/14:44 两次无声死亡: 无 Python 堆栈/无 core/
+# 非 OOM —— vendor .so 静默 exit 类退出不留任何痕迹)。faulthandler 在 SIGSEGV/
+# SIGABRT/SIGBUS 时把 Python 层调用栈打到 stderr(模块级启用, spawn worker 重
+# 导入本模块时同样生效); 干净的 native exit 则由 entrypoint 的 rc 记录兜底。
+try:
+    import faulthandler
+
+    faulthandler.enable()
+except Exception:  # pragma: no cover - 非 CPython/受限环境
+    pass
+
 # naive 本地时间(生产 pod TZ=Asia/Shanghai, 本地=北京): 与 eileen_shadow 的
 # datetime.now() 同口径。写死 Asia/Shanghai 会让 TZ 模拟的验证 pod 里"现在"
 # 落在盘后 → 误判"已过 150100"直接退出(2026-12-17 验证 pod 实锤)。
