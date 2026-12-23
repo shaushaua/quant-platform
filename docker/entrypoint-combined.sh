@@ -117,6 +117,22 @@ echo "[entrypoint] Starting native engine..."
 python -m quant_platform.live_engine.native_engine &
 engine_pid=$!
 
+# 内存压力采样(2026-12-23: memory.events max=18422/oom_kill=0, 全天顶 160Gi
+# 天花板挤页缓存, 但无基线无归因): 每 5 分钟记一行 current/events/PSI,
+# 次日可比对"正常天基线"和事故窗口的爆发速率, 决定是否拆 pod/限额。
+(
+    while true; do
+        {
+            date "+%H:%M:%S"
+            cat /sys/fs/cgroup/memory.current 2>/dev/null
+            grep -E "^(max|oom|oom_kill)" /sys/fs/cgroup/memory.events 2>/dev/null
+            grep some "/sys/fs/cgroup/memory.pressure" 2>/dev/null
+        } | tr "\n" " " >> "${LOG_DIR}/mem_sample.log" 2>/dev/null
+        echo >> "${LOG_DIR}/mem_sample.log" 2>/dev/null
+        sleep 300
+    done
+) &
+
 # minagg 流式生产器(交易员 2026-12-17 minagg_stream_v2): 独立进程, 只读 shm,
 # 不持引擎锁。失败只告警退出, 不拖垮引擎; MINAGG_STREAM_ENABLED!=1 完全不启。
 # 只记录退出码, 不自动重启(无看门狗原则, 2026-12-23 教训); 无声退出(如 vendor
