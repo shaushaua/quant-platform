@@ -81,7 +81,7 @@ test -f vendor/strategy/eileen_min_agg_batch2/eileen_min_agg_batch2.py
 # 镜像内由 Dockerfile 对 SHA256SUMS.txt 本体 sha 钉版(换版=OSS 覆盖+改那行)。
 STREAM_OSS_DIR="${STREAM_OSS_DIR:-oss://quant-mdl-data/vendor/strategy/minagg_stream_v2}"
 STREAM_HTTP_DIR="${STREAM_HTTP_DIR:-https://quant-mdl-data.oss-cn-hangzhou.aliyuncs.com/vendor/strategy/minagg_stream_v2}"
-STREAM_SHA256SUMS_SHA="${STREAM_SHA256SUMS_SHA:-4c5ea8a02333100efd33c4b868419e33a26d5482a6527d4d523f21517b2e7bb2}"
+STREAM_SHA256SUMS_SHA="${STREAM_SHA256SUMS_SHA:-19b7162c45f3d14db1da74a80fe43b0840df56a4223ffb1ca747b32373b05ff4}"
 
 mkdir -p vendor/strategy/minagg_stream_v2
 download_artifact \
