@@ -1267,3 +1267,69 @@ def test_kill_group_peers_kills_sibling():
         outside.kill()
         sibling.wait()
         outside.wait()
+
+def _ppid(pid):
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return int(f.read().rsplit(") ", 1)[1].split()[1])
+    except (OSError, IndexError, ValueError):
+        return -1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="PDEATHSIG/proc 仅 Linux")
+def test_fork_workers_die_with_parent_kill9():
+    """kill -9 会话 leader 后全部 fork worker 被内核回收(12-23 僵尸群回归测试)。
+
+    os.register_at_fork(after_in_child=_set_pdeathsig) 在任何 fork 子进程内
+    武装 PR_SET_PDEATHSIG —— 父进程无论怎么死(含 kill -9), worker 即刻回收。
+    判据用 stat 状态位: Z(僵尸)=已死待收割, 不能用 /proc 存在性(僵尸也有条目)。
+    """
+    import multiprocessing as mp
+    import os
+    import time
+
+    from quant_platform.live_engine import minagg_stream as ms
+
+    def _hold():
+        time.sleep(120)
+
+    def _state(pid):
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                return f.read().rsplit(") ", 1)[1].split()[0]
+        except OSError:
+            return "GONE"
+
+    assert ms._install_worker_pdeathsig._installed is True
+
+    r, w = os.pipe()
+    leader = os.fork()
+    if leader == 0:  # 会话 leader: 起 3 个 fork worker
+        try:
+            os.setsid()
+            procs = [mp.Process(target=_hold) for _ in range(3)]
+            for p in procs:
+                p.start()
+            os.write(w, b"ready")
+        finally:
+            os.close(w)
+            os.close(r)
+        time.sleep(120)
+        os._exit(0)
+    os.close(w)
+    assert os.read(r, 16) == b"ready"
+    os.close(r)
+    kids = []
+    for _ in range(20):
+        kids = [int(n) for n in os.listdir("/proc") if n.isdigit()
+                and _ppid(int(n)) == leader]
+        if len(kids) >= 3:
+            break
+        time.sleep(0.5)
+    assert len(kids) == 3
+    assert all(_state(k) in ("S", "R") for k in kids)  # 杀前必须活着
+
+    os.kill(leader, 9)  # 模拟今天的外部 kill -9
+    time.sleep(2)
+    assert all(_state(k) in ("Z", "GONE") for k in kids), \
+        [(_state(k)) for k in kids]

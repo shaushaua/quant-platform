@@ -331,20 +331,9 @@ def _shm_retry(fn, *args, attempts: int = 4, base_sleep: float = 0.1, **kwargs):
             time.sleep(base_sleep * (i + 1))
 
 
-def _arm_spawn_pdeathsig() -> bool:
-    """spawn worker 内核级父子绑定(主进程内调用为 no-op)。
-
-    multiprocessing spawn 子进程会重导入父进程主模块(即本模块), 模块级调用
-    本函数在每个 worker 里执行 prctl(PR_SET_PDEATHSIG, SIGKILL): 主进程
-    无论因何退出(含外部 kill -9), 内核即刻回收该 worker。今天 13:00 的
-    僵尸群正是 kill -9 主进程后 40 worker 存活抢 shm —— spawn 语义下此函数
-    从根上消除该路径。fork 语义不重导入模块, 由 main() 的组收割兜底。
-    """
+def _set_pdeathsig() -> bool:
+    """prctl(PR_SET_PDEATHSIG, SIGKILL): 父进程死(含 kill -9)时内核回收本进程。"""
     try:
-        from multiprocessing.spawn import get_parent_process
-
-        if get_parent_process() is None:
-            return False  # 主进程(或非 spawn 上下文): 不绑定
         import ctypes
 
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -355,6 +344,37 @@ def _arm_spawn_pdeathsig() -> bool:
         if os.getppid() == 1:
             os.kill(os.getpid(), signal.SIGKILL)
         return True
+    except Exception:
+        return False
+
+
+def _install_worker_pdeathsig() -> None:
+    """vendor worker(fork 模式, dev 节点重放实测)的内核级父子绑定。
+
+    12-23 僵尸群 = kill -9 驱动主进程后 40 个 fork worker 存活抢 shm。
+    fork 子进程不重导入本模块(模块级武装无效), patch multiprocessing
+    内部 _bootstrap 在 3.11 实测拦截不到且导致 worker 早死 —— 改用
+    Python 官方原语 os.register_at_fork(after_in_child=...): 任何 fork
+    子进程内、任何目标代码前执行 prctl, 版本无关, 不动 vendor 一行。
+    本模块只被驱动导入, 注册影响面封闭在该进程树内。
+    """
+    try:
+        if getattr(_install_worker_pdeathsig, "_installed", False):
+            return
+        os.register_at_fork(after_in_child=_set_pdeathsig)
+        _install_worker_pdeathsig._installed = True
+    except Exception:
+        logger.debug("register_at_fork pdeathsig failed", exc_info=True)
+
+
+def _arm_spawn_pdeathsig() -> bool:
+    """spawn 语义下本进程若为 spawn 子进程, 直接武装(兼容 backfill 脚本)。"""
+    try:
+        from multiprocessing.spawn import get_parent_process
+
+        if get_parent_process() is None:
+            return False  # 主进程: 不绑定
+        return _set_pdeathsig()
     except Exception:
         return False
 
@@ -424,7 +444,8 @@ def _acquire_instance_lock(root: Path):
     return fd
 
 
-# 模块级武装: spawn worker 重导入本模块时自动生效(主进程内 no-op)
+# 模块级武装: fork/spawn worker 全覆盖(bootstrap patch) + spawn 自身直武装
+_install_worker_pdeathsig()
 _arm_spawn_pdeathsig()
 
 
