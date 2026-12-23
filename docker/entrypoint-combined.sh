@@ -142,6 +142,26 @@ sampler_pid=$!
 # 只记录退出码, 不自动重启(无看门狗原则, 2026-12-23 教训); 无声退出(如 vendor
 # native exit)至少留下 rc 证据供定位。
 if [ "${MINAGG_STREAM_ENABLED:-0}" = "1" ]; then
+    # RC6.1 盘前自检(交易员 rc6-preflight.sh, 已 COPY 进镜像): 失败只拦
+    # 影子链(驱动不启动), 老链路照常 —— 与"影子层失败不拖老链路"原则一致。
+    preflight_ok=0
+    echo "[entrypoint] Running rc6 preflight..."
+    if timeout 180 bash /app/scripts/rc6/rc6-preflight.sh \
+            > "${LOG_DIR}/rc6_preflight.log" 2>&1; then
+        preflight_ok=1
+        echo "[entrypoint] rc6 preflight PASS"
+    else
+        prc=$?
+        echo "[entrypoint] rc6 preflight FAIL rc=$prc —— 驱动不启动(影子链停), \
+老链路不受影响; 详见 ${LOG_DIR}/rc6_preflight.log"
+        if [ -n "${FEISHU_WEBHOOK_URL:-}" ]; then
+            curl -s -m 5 -X POST -H 'Content-Type: application/json' \
+                -d "{\"msg_type\":\"text\",\"content\":{\"text\":\
+\"[minagg] rc6 preflight FAIL rc=$prc, 驱动未启动, 老链路不受影响\"}}" \
+                "${FEISHU_WEBHOOK_URL}" >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ "$preflight_ok" = "1" ]; then
     echo "[entrypoint] Starting minagg stream producer..."
     # One launch, one wait. Preserve signal vs explicit exit even with set -e.
     TRADING_DAY="$(date +%Y%m%d)" python -u - >> "${LOG_DIR}/minagg_stream.log" 2>&1 <<'MINAGG_EXIT' &
@@ -183,6 +203,7 @@ sys.exit(rc)
 MINAGG_EXIT
     stream_pid=$!
     echo "[entrypoint] minagg stream launcher started (pid=$stream_pid)"
+    fi
 fi
 
 wait -n "$collector_pid" "$engine_pid" 2>/dev/null || true

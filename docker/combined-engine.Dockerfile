@@ -114,6 +114,9 @@ RUN pip install --no-cache-dir --no-deps \
 # (含 quant_platform/inference/eileen/ —— eileen 推理包 .so+配置随代码层进镜像)
 COPY quant_platform/ ./quant_platform/
 
+# RC6.1 盘前自检脚本(entrypoint 开机自动执行, 失败只拦驱动不拖老链路)
+COPY scripts/rc6/ /app/scripts/rc6/
+
 # minagg 策略(v5.13.3-rc2, MINAGG_STRATEGY_PATH 默认路径 /app/strategy/) + 配套文件
 COPY --from=strategy-assembly /assemble/ /app/strategy/
 
