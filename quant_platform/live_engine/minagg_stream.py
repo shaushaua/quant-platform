@@ -442,6 +442,16 @@ def _main_session() -> int:
                           "/data/factors/eileen-shadow/live_windows"))
     workers = _env_int("MINAGG_STREAM_WORKERS", 40)
 
+    # 独立进程组 + 信号收割: 本进程任何死法都不留 worker 僵尸。
+    # 必须在单实例锁之前 —— 锁拒绝路径的退出收割只允许落在自己的空组里;
+    # 若先锁后 setsid, 被拒实例仍留在启动者(entrypoint)的进程组, 组杀会
+    # 误杀引擎(dev 节点重放测试实锤: 被拒实例收割了同组的 timeout 监护)。
+    try:
+        os.setsid()
+    except OSError:
+        pass  # 已是会话组长(如被重启脚本 setsid 过)
+    _install_exit_reaper()
+
     # 单实例: 已有驱动在跑就拒绝启动(flock 随进程死亡自动释放)
     lock_fd = _acquire_instance_lock(root)
     if lock_fd is None:
@@ -450,13 +460,6 @@ def _main_session() -> int:
                f"如确认无实例请查 /proc 后清理")
         logger.error("[minagg-stream] 单实例锁被占, 退出")
         return 2
-
-    # 独立进程组 + 信号收割: 本进程任何死法都不留 worker 僵尸
-    try:
-        os.setsid()
-    except OSError:
-        pass  # 已是会话组长(如被重启脚本 setsid 过)
-    _install_exit_reaper()
 
     # 资源让位(2026-12-23 教训: 14:50 驱动冻结/产出与老链路最重的
     # daily_position 同秒叠加, 尾盘调仓被拖 11 分钟): 驱动全树降 CPU 优先级,
