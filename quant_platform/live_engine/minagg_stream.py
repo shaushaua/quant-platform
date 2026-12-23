@@ -16,12 +16,23 @@ entrypoint 在 MINAGG_STREAM_ENABLED=1 时以
 eileen 影子进程经 PublishedWindows(live_root) 消费 3/4 的产物。首跑未在真实
 盘中验证过生产器本体(交易员自验 2024-01-02 回放); 失败即告警退出, 不影响
 老链路。应急: MINAGG_STREAM_ENABLED=0 重启 pod 即完全停用。
+
+防僵尸(2026-12-23 实锤教训: 主进程被 kill -9 后 vendor worker 存活抢
+shm/CPU, 反打老链路尾盘调仓), 不用任何外部看门狗, 三层内核级保证:
+  1. 模块级 _arm_spawn_pdeathsig(): spawn worker 重导入本模块时自动
+     prctl(PR_SET_PDEATHSIG, SIGKILL) —— 父进程无论怎么死(含 kill -9),
+     内核直接回收 worker;
+  2. main() setsid 独立进程组 + 任何退出路径(正常/异常/信号)最后
+     _kill_group_peers() 收割同组全部 worker;
+  3. .driver.lock flock 单实例 —— 双驱动并跑(今天僵尸群互踩的直接诱因)
+     在启动时就地拒绝, 锁随进程死亡自动释放。
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import signal
 import sys
 import time
 from datetime import datetime, timedelta
@@ -309,7 +320,104 @@ def _shm_retry(fn, *args, attempts: int = 4, base_sleep: float = 0.1, **kwargs):
             time.sleep(base_sleep * (i + 1))
 
 
-def main() -> int:
+def _arm_spawn_pdeathsig() -> bool:
+    """spawn worker 内核级父子绑定(主进程内调用为 no-op)。
+
+    multiprocessing spawn 子进程会重导入父进程主模块(即本模块), 模块级调用
+    本函数在每个 worker 里执行 prctl(PR_SET_PDEATHSIG, SIGKILL): 主进程
+    无论因何退出(含外部 kill -9), 内核即刻回收该 worker。今天 13:00 的
+    僵尸群正是 kill -9 主进程后 40 worker 存活抢 shm —— spawn 语义下此函数
+    从根上消除该路径。fork 语义不重导入模块, 由 main() 的组收割兜底。
+    """
+    try:
+        from multiprocessing.spawn import get_parent_process
+
+        if get_parent_process() is None:
+            return False  # 主进程(或非 spawn 上下文): 不绑定
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        PR_SET_PDEATHSIG, SIGKILL = 1, 9
+        if libc.prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0:
+            return False
+        # 竞态兜底: prctl 生效前父已死(getppid 已被接管)则立即自杀
+        if os.getppid() == 1:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return True
+    except Exception:
+        return False
+
+
+def _kill_group_peers() -> int:
+    """SIGKILL 同进程组内除自身外的全部进程(worker 收割兜底)。
+
+    Linux /proc 遍历实现(容器内可用), 其他平台 no-op。供 main() 的所有
+    退出路径调用: Producer 异常时 __exit__ 的 join 可能因 worker 楔死而不
+    返回, 这里保证主进程退出前同组 worker 全部被杀, 不留资源占用。
+    """
+    me, pgid, n = os.getpid(), os.getpgrp(), 0
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return 0
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == me:
+            continue
+        try:
+            if os.getpgid(pid) == pgid:
+                os.kill(pid, signal.SIGKILL)
+                n += 1
+        except OSError:
+            continue
+    return n
+
+
+def _install_exit_reaper() -> None:
+    """SIGTERM/SIGINT/SIGHUP → 收割同组后立即退出(不等 worker join)。"""
+    def _reap_and_exit(signum, _frame):
+        n = _kill_group_peers()
+        try:
+            logger.warning("[minagg-stream] 信号 %d: 收割同组 %d 进程后退出",
+                           signum, n)
+        finally:
+            os._exit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            signal.signal(sig, _reap_and_exit)
+        except (ValueError, OSError):
+            pass
+
+
+def _acquire_instance_lock(root: Path):
+    """单实例 flock; 返回持有的 fd 或 None(已有实例在跑)。
+
+    锁文件在 MINAGG_STREAM_ROOT 根, 进程退出(含 kill -9)内核自动释放,
+    无陈锁问题 —— 崩溃后直接重拉即可。双实例并跑会互相踩 shm 换代与
+    store 快照(2026-12-23 13:00 僵尸群互踩的直接诱因), 必须就地拒绝。
+    """
+    import fcntl
+
+    root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(root / ".driver.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    os.ftruncate(fd, 0)
+    os.write(fd, str(os.getpid()).encode())
+    return fd
+
+
+# 模块级武装: spawn worker 重导入本模块时自动生效(主进程内 no-op)
+_arm_spawn_pdeathsig()
+
+
+def _main_session() -> int:
     logging.basicConfig(level=_env("LOG_LEVEL", "INFO"),
                         format="%(asctime)s %(levelname)s %(name)s %(message)s")
     day = _env("TRADING_DAY") or datetime.now(TZ).strftime("%Y%m%d")
@@ -322,6 +430,22 @@ def main() -> int:
     live_root = Path(_env("EILEEN_LIVE_WINDOWS",
                           "/data/factors/eileen-shadow/live_windows"))
     workers = _env_int("MINAGG_STREAM_WORKERS", 40)
+
+    # 单实例: 已有驱动在跑就拒绝启动(flock 随进程死亡自动释放)
+    lock_fd = _acquire_instance_lock(root)
+    if lock_fd is None:
+        _alert("[minagg-stream] 拒绝启动: 已有实例在跑",
+               f"{day}: {root}/.driver.lock 被持有 —— 禁止双驱动并跑(会互踩 shm/快照), "
+               f"如确认无实例请查 /proc 后清理")
+        logger.error("[minagg-stream] 单实例锁被占, 退出")
+        return 2
+
+    # 独立进程组 + 信号收割: 本进程任何死法都不留 worker 僵尸
+    try:
+        os.setsid()
+    except OSError:
+        pass  # 已是会话组长(如被重启脚本 setsid 过)
+    _install_exit_reaper()
 
     _setup_bundle()
     from minute_store import LABELS, MinuteStore  # noqa: E402  (bundle 目录)
@@ -416,6 +540,19 @@ def main() -> int:
                     logger.exception("[minagg-stream] 窗口发布 %s 失败", label)
     logger.info("[minagg-stream] %s 全天完成", day)
     return 0
+
+
+def main() -> int:
+    """入口: 会话结束(任何返回路径/异常)后统一收割同组 worker, 不留僵尸。"""
+    try:
+        rc = _main_session()
+    except BaseException:
+        _kill_group_peers()
+        raise
+    reaped = _kill_group_peers()
+    if reaped:
+        logger.info("[minagg-stream] 退出前收割同组残留 worker %d 个", reaped)
+    return rc
 
 
 if __name__ == "__main__":

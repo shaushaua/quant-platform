@@ -10,6 +10,7 @@
   6. 跨日 done_all 复位 / busy 告警限频 / 预热初始化 / 初始化失败只告警一次
 """
 import os
+import sys
 from datetime import datetime
 from unittest import mock
 
@@ -1209,3 +1210,60 @@ def test_shadow_tick_real_holdings_and_gate_integration(shadow, tmp_path):
     assert summary["real_holdings"] is True and summary["dry_run"] is True
     assert summary["frozen"] == ["688311"]
     assert (out / "products" / "20261222_real_init" / "real_holdings_000985.csv").is_file()
+
+
+# ── 驱动防僵尸(2026-12-23: kill -9 主进程后 worker 存活反打老链路) ──────
+
+
+def test_spawn_pdeathsig_noop_in_main_process():
+    """主进程内 _arm_spawn_pdeathsig 为 no-op 且不抛错(spawn worker 内才武装)。"""
+    from quant_platform.live_engine import minagg_stream as ms
+
+    assert ms._arm_spawn_pdeathsig() is False
+
+
+def test_instance_lock_single_hold(tmp_path):
+    """单实例 flock: 第二次获取被拒; 持有者释放后可再次获取。"""
+    from quant_platform.live_engine import minagg_stream as ms
+
+    fd1 = ms._acquire_instance_lock(tmp_path)
+    assert fd1 is not None
+    assert (tmp_path / ".driver.lock").is_file()
+    try:
+        assert ms._acquire_instance_lock(tmp_path) is None  # 双实例就地拒绝
+    finally:
+        os.close(fd1)  # 内核释放 flock
+    fd2 = ms._acquire_instance_lock(tmp_path)
+    assert fd2 is not None
+    os.close(fd2)
+
+
+def test_kill_group_peers_safe_without_proc():
+    """无 /proc 平台(darwin/测试环境) no-op 不抛错, 返回 int。"""
+    from quant_platform.live_engine import minagg_stream as ms
+
+    assert isinstance(ms._kill_group_peers(), int)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc 进程组收割仅 Linux 生效")
+def test_kill_group_peers_kills_sibling():
+    """同进程组的兄弟进程被收割, 组外进程不受影响(Linux 容器语义)。"""
+    import subprocess
+    import time as _time
+
+    from quant_platform.live_engine import minagg_stream as ms
+
+    sibling = subprocess.Popen(["sleep", "60"])
+    outside = subprocess.Popen(
+        ["setsid", "sleep", "60"])  # 独立会话 → 不同进程组
+    _time.sleep(0.3)
+    try:
+        reaped = ms._kill_group_peers()
+        assert reaped >= 1
+        assert sibling.poll() is not None       # 同组: 已被 SIGKILL
+        assert outside.poll() is None           # 组外: 不受影响
+    finally:
+        sibling.kill()
+        outside.kill()
+        sibling.wait()
+        outside.wait()
