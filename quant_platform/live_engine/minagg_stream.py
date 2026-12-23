@@ -458,6 +458,20 @@ def _main_session() -> int:
         pass  # 已是会话组长(如被重启脚本 setsid 过)
     _install_exit_reaper()
 
+    # 资源让位(2026-12-23 教训: 14:50 驱动冻结/产出与老链路最重的
+    # daily_position 同秒叠加, 尾盘调仓被拖 11 分钟): 驱动全树降 CPU 优先级,
+    # nice 随 fork+exec 继承覆盖全部 worker —— 任何争抢下老链路必赢, 代价只是
+    # 重负载时新因子分钟慢若干秒(可补录)。冻结时刻是 T+481ms 可见性契约,
+    # 不能挪; 让优先级是结构性保证, 与驱动在干什么无关。
+    try:
+        nice = _env_int("MINAGG_STREAM_NICE", 15)
+        if nice > 0:
+            os.nice(nice)
+            logger.info("[minagg-stream] CPU 优先级让位: nice +%d(老链路争抢时必赢)",
+                        nice)
+    except OSError:
+        logger.warning("[minagg-stream] 降优先级失败, 继续原优先级", exc_info=True)
+
     _setup_bundle()
     from minute_store import LABELS, MinuteStore  # noqa: E402  (bundle 目录)
     from quant_platform.data.native_shm_reader import KIND_DEAL, KIND_ORDER, KIND_TICK
