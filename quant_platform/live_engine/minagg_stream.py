@@ -158,7 +158,7 @@ def _committed_rows(f, h) -> int:
     return n
 
 
-def _boundary_counts(paths, wanted, day, label):
+def _boundary_counts(paths, wanted, day, label, unavailable=None):
     """Read the collector's sealed prefix under an even, stable SHM generation."""
     import struct
     from quant_platform.data.native_shm_reader import NativeShmHeader, SHM_HEADER_SIZE, COLS_BY_KIND
@@ -172,13 +172,18 @@ def _boundary_counts(paths, wanted, day, label):
         val = paths[key]
         parts = val if isinstance(val, (list, tuple)) else [val]
         counts[key], identities[key] = [], []
-        for p in parts:
+        for index_part, p in enumerate(parts):
             path = Path(p)
+            if index_part or "_part" in path.name:
+                from quant_platform.data.native_shm_reader import parse_shm_filename
+                parsed = parse_shm_filename(path.name)
+                if parsed is not None and parsed[2] != index_part:
+                    raise RuntimeError(f"MISSING_SHM_PART {key} expected={index_part} actual={parsed[2]}")
             cut = path.parent / ".minagg-cuts" / path.name
             with path.open("rb") as f, cut.open("rb") as c:
                 fd = f.fileno()
                 st = os.fstat(fd)
-                until = time.monotonic() + .05
+                until = time.monotonic() + 10.0
                 while True:
                     a = os.pread(fd, SHM_HEADER_SIZE, 0)
                     h = NativeShmHeader(a)
@@ -214,7 +219,7 @@ def _boundary_counts(paths, wanted, day, label):
         if len(counts[key]) < len(parts):
             paths[key] = parts[:len(counts[key])]
 
-    def read_key(key):
+    def read_committed_key(key):
         # A newly created mmap can be visible just before its header/ledger.
         # Retry only this key, always at the same cut. A nonempty invalid
         # identity, wrong day or invalid prefix is never accepted.
@@ -228,6 +233,13 @@ def _boundary_counts(paths, wanted, day, label):
                 if not transient or delay is None:
                     raise
                 time.sleep(delay)
+    def read_key(key):
+        try:
+            return read_committed_key(key)
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            if unavailable is None or not _cut_failure(exc):
+                raise
+            unavailable[key[0]] = str(exc)
     # Independent file descriptors; the ledger fixes each count before I/O starts.
     with ThreadPoolExecutor(max_workers=12, thread_name_prefix="cut-read") as pool:
         for _ in pool.map(read_key, wanted):
@@ -253,11 +265,19 @@ def _scan_pool_files(shm_dir: str) -> Dict:
     return out
 
 
-def _boundary_snapshot(shm_dir: str, wanted_codes, day, label) -> tuple:
+def _cut_failure(exc):
+    return isinstance(exc, FileNotFoundError) or str(exc).startswith((
+        "SHM_HEADER_BUSY", "MISSING_SHM_PART", "FROZEN_SHM_CHANGED ", "CUT_INCOMPLETE ",
+        "CUT_LEDGER_INVALID ", "BAD_SHM_HEADER", "BAD_CUTOFF_COUNT",
+        "INVALID_COMMITTED_TAIL ", "header too small:", "bad magic: 0x0000000000000000",
+        "unsupported version: 0"))
+
+
+def _boundary_snapshot(shm_dir: str, wanted_codes, day, label, unavailable=None) -> tuple:
     """边界时刻取完整文件集 + 各文件已提交行数。
 
     开盘换档/部件滚动会造成毫秒级文件瞬失(2026-12-18 09:31:00.5 实锤:
-    000001.SZ tick 扫描缺失 → freeze KeyError → 按契约全会话终止)。
+    000001.SZ tick 扫描缺失 → freeze KeyError → 旧版本会话终止)。
     有界重扫等待补齐(10 次 × ~50ms, 远小于分钟预算); 仍缺则记录缺少的分片并拒绝冻结。"""
     from quant_platform.data.native_shm_reader import KIND_DEAL, KIND_ORDER, KIND_TICK
 
@@ -269,11 +289,17 @@ def _boundary_snapshot(shm_dir: str, wanted_codes, day, label) -> tuple:
         time.sleep(0.05)
         files = _scan_pool_files(shm_dir)
     if not wanted <= files.keys():
-        raise RuntimeError("MISSING_SHM_PART " + repr(sorted(wanted - files.keys())[:5]))
+        if unavailable is None:
+            raise RuntimeError("MISSING_SHM_PART " + repr(sorted(wanted - files.keys())[:5]))
+        for code, kind in sorted(wanted - files.keys()):
+            unavailable[code] = f"MISSING_SHM_PART kind={kind}"
+        wanted = {key for key in wanted if key[0] not in unavailable}
     # counts 键必须是 (code,kind) 元组 —— 2026-12-18 双实锤(09:31 生产 + pod 内
     # 实时路径): 传裸代码字符串集合给 _boundary_counts, `key not in wanted` 永假,
     # counts 恒空 → freeze 秒 KeyError。补跑路径(推导计数, 元组键)15/15 全绿对照。
-    return (files, *_boundary_counts(files, wanted, day, label))
+    if unavailable is None:
+        return (files, *_boundary_counts(files, wanted, day, label))
+    return (files, *_boundary_counts(files, wanted, day, label, unavailable))
 
 
 def _publish_v2_window(store, labels, live_root: Path, day: str, start: str, stop: str) -> None:
@@ -291,16 +317,28 @@ def _publish_v2_window(store, labels, live_root: Path, day: str, start: str, sto
     v2cols = list(INPUT_CONFIG["v2"])
     start_ts, stop_ts = _stamp(day, start), _stamp(day, stop)
     parts = []
+    partial = {}
     for label in labels:
         ts = _stamp(day, label)
         if start_ts <= ts < stop_ts:
             f = store.file(label)
             if not f.is_file():
                 raise RuntimeError(f"v2 窗口缺分钟 {label}({f})")
-            parts.append(pa.ipc.open_file(f).read_all().select(v2cols))
+            minute = pa.ipc.open_file(f).read_all()
+            store._check(minute, label)
+            if minute.num_rows != len(store.codes):
+                failed = json.loads(minute.schema.metadata[b"minagg.failed"])
+                partial[label] = sorted(failed)
+                if {c[-2:] for c in store.codes} != set(minute["exchange"].to_pylist()):
+                    raise RuntimeError("V2_MISSING_EXCHANGE " + label)
+                minute = minute.replace_schema_metadata(None)
+            parts.append(minute.select(v2cols))
     if not parts:
         raise RuntimeError(f"v2 窗口空 [{start},{stop})")
     table = pa_concat(parts)
+    if partial:
+        logger.warning("[minagg-stream] PARTIAL_WINDOW day=%s stop=%s failures=%s", day, stop, partial)
+        table = table.replace_schema_metadata({b"minagg.failed_by_label": json.dumps(partial).encode()})
     out_dir = live_root / day / "v2"
     out_dir.mkdir(parents=True, exist_ok=True)
     final = out_dir / f"{start}_{stop}.parquet"
@@ -370,16 +408,19 @@ def _initial_last_stop(first: str, labels, store=None) -> str:
     return "000000"
 
 
-def _shm_retry(fn, *args, attempts: int = 4, base_sleep: float = 0.1, **kwargs):
+def _shm_retry(fn, *args, attempts: int = 4, base_sleep: float = 0.1, last_partial=None, **kwargs):
     """Retry transient header reads with the same cutoff. Never take later counts."""
     for i in range(attempts):
         try:
+            if last_partial is not None and i == attempts - 1:
+                kwargs["unavailable"] = last_partial
             return fn(*args, **kwargs)
-        except RuntimeError as exc:
-            if not str(exc).startswith(("SHM_HEADER_BUSY", "MISSING_SHM_PART")):
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            retryable = (_cut_failure(exc) if last_partial is not None else
+                         isinstance(exc, FileNotFoundError) or str(exc).startswith(("SHM_HEADER_BUSY", "MISSING_SHM_PART")))
+            if not retryable or i == attempts - 1:
                 raise
-            if i == attempts - 1:
-                raise
+            logger.warning("[minagg-stream] SHM_REOPEN attempt=%d error=%s", i+1, exc)
             time.sleep(base_sleep * (i + 1))
 
 
@@ -607,6 +648,7 @@ def _main_session() -> int:
         store = MinuteStore(str(root), day, codes)
     live_root.mkdir(parents=True, exist_ok=True)
 
+    import stream_producer as runtime
     from stream_producer import Producer  # noqa: E402
 
     from concurrent.futures import ThreadPoolExecutor
@@ -647,10 +689,20 @@ def _main_session() -> int:
                 # an explicitly started, unpaused cut can be retried on restart.
                 if not replay:
                     put_json(root/day/"capturing"/(label+".json"), {"day":day,"label":label})
-                files, counts, ids = _shm_retry(
-                    _boundary_snapshot, shm_dir, set(store.codes), day, label)
-                logger.info("[minagg-stream] label=%s stage=freeze", label)
-                _shm_retry(record_frozen, store, label, files, counts=counts, identities=ids)
+                try:
+                    unavailable = {}
+                    files, counts, ids = _shm_retry(
+                        _boundary_snapshot, shm_dir, set(store.codes), day, label, last_partial=unavailable)
+                    logger.info("[minagg-stream] label=%s stage=freeze", label)
+                    _shm_retry(record_frozen, store, label, files, counts=counts, identities=ids,
+                               last_partial=unavailable, **({"unavailable": unavailable} if unavailable else {}))
+                except (FileNotFoundError, RuntimeError, ValueError) as exc:
+                    if not _cut_failure(exc):
+                        raise
+                    # Retain capturing/<label>.json. No fallback to current counts.
+                    logger.exception("[minagg-stream] CUT_BLOCKED day=%s label=%s", day, label)
+                    events.put(("blocked_cut", (label, str(exc))))
+                    continue
                 logger.info("[minagg-stream] label=%s stage=frozen lag=%.3fs",
                             label, (_now()-boundary).total_seconds())
                 events.put(("ready", label))
@@ -700,6 +752,15 @@ def _main_session() -> int:
                 if kind == "error":
                     label, exc = value
                     raise exc
+                if kind == "blocked_cut":
+                    label, reason = value
+                    failures.append(("freeze", label))
+                    _alert("[minagg-stream] 冻结失败，保留缺口", f"{day} {label}: {reason}"[:256])
+                    # V2 uses [start,stop). A missing stop itself is outside this window.
+                    if label in SNAP_STOPS:
+                        v1.submit(publish, "v1", label)
+                        v2.submit(publish, "v2", label)
+                    continue
                 label = value
                 if kind == "skip":
                     skipped.append(label)
@@ -720,8 +781,21 @@ def _main_session() -> int:
                     logger.info("[minagg-stream] pid=%d bundle=%s workers=%s", os.getpid(),
                                 sys.modules[Producer.__module__].__file__, [w.pid for w in children])
                 logger.info("[minagg-stream] label=%s stage=produce backlog=%d", label, events.qsize())
-                stats = producer.produce(label)
+                try:
+                    stats = producer.produce(label)
+                except runtime.FrozenMinuteBlocked as exc:
+                    # All workers replied. Keep their state and continue with the next label.
+                    previous = label
+                    failures.append(("minute", label))
+                    logger.error("[minagg-stream] %s day=%s stocks=%s", exc, day, exc.failed)
+                    _alert("[minagg-stream] 单股重建失败，本分钟未发布", f"{day} {exc}"[:256])
+                    if label in SNAP_STOPS:
+                        v2.submit(publish, "v2", label)
+                    continue
                 previous = label
+                if stats.get("failed_stocks"):
+                    missing = sorted(stats["failed_stocks"])
+                    _alert("[minagg-stream] 缺行发布", f"{day} {label} 缺 {len(missing)} 只 {missing}")
                 logger.info("[minagg-stream] %s 产出 %.3fs workers=%s compute=%.3fs",
                             label, stats["seconds"],stats["workers"],stats["compute"])
                 if label in SNAP_STOPS:

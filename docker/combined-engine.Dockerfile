@@ -125,7 +125,7 @@ COPY --from=strategy-assembly /assemble/ /app/strategy/
 # 包自带 SHA256SUMS.txt 的 sha256(换版 = OSS 覆盖整个前缀 + 改本行 + 脚本里的
 # STREAM_SHA256SUMS_SHA)。进镜像后整包完整性再 sha256sum -c 一次。
 COPY vendor/strategy/minagg_stream_v2/ /app/strategy/minagg_stream/
-RUN echo "19b7162c45f3d14db1da74a80fe43b0840df56a4223ffb1ca747b32373b05ff4  /app/strategy/minagg_stream/SHA256SUMS.txt" | sha256sum -c && \
+RUN echo "de1c220b3bec496edc38ccaee941d6b48170b44b566c799ffaa87b61bf423f94  /app/strategy/minagg_stream/SHA256SUMS.txt" | sha256sum -c && \
     cd /app/strategy/minagg_stream && sha256sum -c SHA256SUMS.txt --quiet
 
 ENV LD_LIBRARY_PATH=/opt/native-mdl-collector/lib:/opt/mdl-client

@@ -1371,7 +1371,16 @@ def test_minagg_rollover_and_delayed_ledger(tmp_path):
             assert len(ids[key]) == len(expected)
     assert len(sleeps) == 1
 
-def test_minagg_local_resume_with_frozen_work(tmp_path):
+    for missing_files in ([files[1]], [files[0], files[2]]):
+        with pytest.raises(RuntimeError, match="MISSING_SHM_PART"):
+            ms._boundary_counts({key: missing_files}, {key}, "20240102", "093300")
+        missing = {}
+        ms._boundary_counts({key: missing_files}, {key}, "20240102", "093300", missing)
+        assert missing[key[0]].startswith("MISSING_SHM_PART")
+
+
+@pytest.mark.parametrize("failure", [None, "read", "stock", "cut"])
+def test_minagg_local_resume_with_frozen_work(tmp_path, failure):
     from types import SimpleNamespace
     from contextlib import ExitStack
     from quant_platform.live_engine import minagg_stream as ms
@@ -1386,7 +1395,14 @@ def test_minagg_local_resume_with_frozen_work(tmp_path):
     (folder/"minutes"/"094500.arrow").touch()
     store = SimpleNamespace(codes=("600006.SH",),file=lambda label:folder/"minutes"/(label+".arrow"))
     labels = ("094500","100600","100700","100800","100900")
-    calls, starts, frozen, windows = [], [], [], []
+    calls, starts, frozen, windows, attempts = [], [], [], [], []
+    class Blocked(RuntimeError):
+        failed = {"600006.SH": "sequence reversal"}
+    def freeze(store, label, *args, **kwargs):
+        attempts.append(label)
+        if label == "100700" and (failure == "cut" or (failure == "read" and attempts.count(label) == 1)):
+            raise FileNotFoundError("missing SHM part")
+        frozen.append(label)
     class Probe:
         workers = ()
         def __init__(self,*args,**kwargs):
@@ -1395,6 +1411,8 @@ def test_minagg_local_resume_with_frozen_work(tmp_path):
             pass
         def produce(self,label):
             calls.append(label)
+            if failure == "stock" and label == "100600":
+                raise Blocked()
             return dict(workers=1,seconds=0.,compute=0.)
     def window(kind, label):
         windows.append((kind,label))
@@ -1418,9 +1436,11 @@ def test_minagg_local_resume_with_frozen_work(tmp_path):
             (ms,"_publish_v2_window",lambda *a:window("v2",a[-2]+"_"+a[-1]))]:
             stack.enter_context(mock.patch.object(obj,attr,val))
         stack.enter_context(mock.patch.dict(sys.modules, {
-            "stream_producer":SimpleNamespace(Producer=Probe),
+            "stream_producer":SimpleNamespace(Producer=Probe, FrozenMinuteBlocked=Blocked),
             "minute_store":SimpleNamespace(LABELS=labels,MinuteStore=lambda *a:store,put_json=lambda *a:None),
-            "freeze":SimpleNamespace(record_frozen=lambda s,label,*a,**kw:frozen.append(label))}))
-        assert ms._main_session()==0
-    assert calls==["100600","100700","100900"] and frozen==["100700","100900"]
+            "freeze":SimpleNamespace(record_frozen=freeze)}))
+        assert ms._main_session() == int(failure in ("stock", "cut"))
+    assert attempts.count("100700") == {"read": 2, "cut": 4}.get(failure, 1)
+    assert frozen == (["100900"] if failure == "cut" else ["100700","100900"])
+    assert calls == ["100600", *frozen]
     assert len(starts)==2 and sorted(windows)==[("v1","094500"),("v2","000000_094500")]
