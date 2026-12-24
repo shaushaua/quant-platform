@@ -1,82 +1,209 @@
 {
-  "day": "20240102",
-  "event_data_through_label": "144300",
-  "simulated_clock": true,
-  "production_image": false,
-  "session_recovery": {
+  "version": "RC6.3",
+  "date": "2026-12-24",
+  "source_baseline": "6bf85b8fc2c2dcd28ea473e71e3431c5b1e61d60",
+  "entry_SHA256": "e925e6f42de54f05dc9262195d57c17de1c692ceb9a2d8efcc024d6f901d7ee7",
+  "unchanged_feature_shared_objects": 81,
+  "optimizer_binary_changed": false,
+  "scope": "Local Linux historical frozen-prefix replay and injected failures. No deployed image, live market, account or orders. Source events end at 14:43. Later labels have empty updates.",
+  "full_schedule_reference": "RC6.2 archived Arrow files. Exact IDs, order, timestamps, null masks and 326 feature values.",
+  "full_schedule": {
+    "day": "20240102",
+    "entry": "e925e6f42de54f05dc9262195d57c17de1c692ceb9a2d8efcc024d6f901d7ee7",
+    "stocks": 80,
+    "workers": 4,
+    "labels": 241,
+    "rows": 19280,
+    "features": 326,
+    "finite": 5019348,
+    "nulls": 1265932,
+    "nan_non_null": 0,
+    "inf": 0,
+    "byte_identical_files": 241
+  },
+  "initial_40_worker_control": {
+    "note": "Pre-cap candidate before enabling 20 missing stocks. Kept separate from final release tests.",
+    "day": "20240102",
+    "entry": "f32a69c0e05dd96c5cf3903ad90534e5f11a66bc0d13d5e64a02d7450da4895a",
     "stocks": 80,
     "workers": 40,
     "labels": 241,
     "rows": 19280,
-    "columns": 326,
-    "cells": 6285280,
-    "nulls": 1265932,
+    "features": 326,
     "finite": 5019348,
+    "nulls": 1265932,
     "nan_non_null": 0,
-    "infinity": 0,
-    "minute_file_mismatches": 0,
-    "duplicate_keys": 0,
-    "minute_files_sha256_in_order": "2c7124adc5e2684d8fe4baa8f03d799f6ed9685c02a98df3ab0276d18ce8734e",
-    "windows": [
-      {
-        "start": "000000",
-        "stop": "094500",
-        "v1_rows": 80,
-        "v2_rows": 1120,
-        "v2_cols": 150
-      },
-      {
-        "start": "094500",
-        "stop": "103000",
-        "v1_rows": 80,
-        "v2_rows": 3600,
-        "v2_cols": 150
-      },
-      {
-        "start": "103000",
-        "stop": "113000",
-        "v1_rows": 80,
-        "v2_rows": 4800,
-        "v2_cols": 150
-      },
-      {
-        "start": "113000",
-        "stop": "133000",
-        "v1_rows": 80,
-        "v2_rows": 2400,
-        "v2_cols": 150
-      },
-      {
-        "start": "133000",
-        "stop": "145000",
-        "v1_rows": 80,
-        "v2_rows": 6400,
-        "v2_cols": 150
-      }
-    ]
+    "inf": 0,
+    "byte_identical_files": 241
   },
   "afternoon": {
+    "day": "20240102",
+    "entry": "e925e6f42de54f05dc9262195d57c17de1c692ceb9a2d8efcc024d6f901d7ee7",
     "stocks": 512,
     "workers": 40,
     "labels": 5,
     "rows": 2560,
-    "columns": 326,
-    "cells": 834560,
-    "nulls": 110658,
+    "features": 326,
     "finite": 723902,
+    "nulls": 110658,
     "nan_non_null": 0,
-    "infinity": 0,
-    "minute_file_mismatches": 0,
-    "duplicate_keys": 0,
-    "minute_files_sha256_in_order": "2bec1182abec6d12c78b9c764647accfa6858b43c889a05219454fda84db3f59",
-    "windows": [
+    "inf": 0,
+    "byte_identical_files": 5
+  },
+  "timing": {
+    "labels": [
+      "143900",
+      "144000",
+      "144100",
+      "144200",
+      "144300"
+    ],
+    "metric": "Producer.produce wall seconds including Arrow write. First minute is a cold start. Excludes freeze, window publishing and inference. 40 workers on 24 logical CPUs. The last pair ran after the 241-minute replay finished. Not a full-market benchmark.",
+    "runs": [
       {
-        "start": "000000",
-        "stop": "144300",
-        "v1_rows": 512,
-        "v2_rows": 2048,
-        "v2_cols": 150
+        "order": "RC6.3 then RC6.2",
+        "parallel_day_replay": true,
+        "rc6.2": {
+          "workers": 40,
+          "stocks": 512,
+          "producer_s": [
+            14.8213,
+            8.1529,
+            8.2247,
+            6.3213,
+            7.6066
+          ],
+          "warm_median_s": 7.8797,
+          "warm_mean_s": 7.5763
+        },
+        "rc6.3": {
+          "workers": 40,
+          "stocks": 512,
+          "producer_s": [
+            16.9235,
+            7.5133,
+            7.5089,
+            6.2972,
+            6.3907
+          ],
+          "warm_median_s": 6.9498,
+          "warm_mean_s": 6.9275
+        }
+      },
+      {
+        "order": "RC6.2 then RC6.3",
+        "parallel_day_replay": true,
+        "rc6.2": {
+          "workers": 40,
+          "stocks": 512,
+          "producer_s": [
+            14.2953,
+            5.6482,
+            5.7478,
+            6.8964,
+            7.4103
+          ],
+          "warm_median_s": 6.3221,
+          "warm_mean_s": 6.4257
+        },
+        "rc6.3": {
+          "workers": 40,
+          "stocks": 512,
+          "producer_s": [
+            16.9759,
+            6.7896,
+            6.6901,
+            7.3537,
+            7.3467
+          ],
+          "warm_median_s": 7.0681,
+          "warm_mean_s": 7.045
+        }
+      },
+      {
+        "order": "RC6.3 then RC6.2",
+        "parallel_day_replay": false,
+        "rc6.2": {
+          "workers": 40,
+          "stocks": 512,
+          "producer_s": [
+            11.1498,
+            6.324,
+            5.6856,
+            6.0064,
+            6.3544
+          ],
+          "warm_median_s": 6.1652,
+          "warm_mean_s": 6.0926
+        },
+        "rc6.3": {
+          "workers": 40,
+          "stocks": 512,
+          "producer_s": [
+            13.6173,
+            5.8325,
+            6.2315,
+            6.0107,
+            5.5676
+          ],
+          "warm_median_s": 5.9216,
+          "warm_mean_s": 5.9106
+        }
+      }
+    ],
+    "rc6.2": {
+      "mean_incremental_s": 6.6982,
+      "mean_cold_s": 13.4221
+    },
+    "rc6.3": {
+      "mean_incremental_s": 6.6277,
+      "mean_cold_s": 15.8389
+    },
+    "cold_only_equal_layout_143900": [
+      {
+        "order": "RC6.2 first",
+        "rc6.2_s": 10.9834,
+        "rc6.3_s": 12.9961
+      },
+      {
+        "order": "RC6.3 first",
+        "rc6.2_s": 11.4612,
+        "rc6.3_s": 12.229
       }
     ]
-  }
+  },
+  "partial_minute": {
+    "pool": 80,
+    "failures_by_minute": [
+      0,
+      20,
+      1,
+      0,
+      21,
+      0
+    ],
+    "published_rows": [
+      80,
+      60,
+      79,
+      80,
+      null,
+      80
+    ],
+    "same_worker_pool": true,
+    "survivor_differences": 0,
+    "v2_readback": {
+      "rows": 299,
+      "projected_columns": 150,
+      "duplicate_keys": 0
+    }
+  },
+  "checks": [
+    "Real Tape guard errors and isolated replays, ordered prefix validations, short header and file replacement",
+    "SHM part gaps, count rollback, new part initialization, exact +481ms, deferred parent link and full trade retention",
+    "SZ out-of-domain order vs physical omission, SH mixed, legitimate market orders and price boundaries",
+    "Missing file between freeze and produce, subsequent exact recovery, partial read_through queries",
+    "32 selected platform tests and 9 shadow scheduling/account simulations, isolated dependencies, no full optimizer solve",
+    "Both patches applied independently and matched all nine target files. Preflight with compiled collector probe, isolated engine dependencies and actual worker spawn."
+  ]
 }

@@ -299,14 +299,14 @@ def test_account_evolve_by_returned_volumes(shadow):
     assert fill["buy_amount"] == 5000000.0 and fill["fees"] == 150.0
     assert a.cash == 1e7 - 5000000.0 - 150.0
     assert int(a.vol["000001"]) == 300000 and int(a.vol["600000"]) == 100000
-    # 第二档: 模型要求卖掉 000001 一半 —— 按返回股数演进, T+1 可用=原持仓
+    # 第二档: 模型要求卖掉 000001 一半 —— 000001 是当日买入, T+1 全天可用为 0
     t2 = pd.DataFrame({"code": ["000001"], "position": [0.15],
                        "target_volume": [150000], "buy_volume": [0], "sell_volume": [150000]})
     fill2 = a.apply_targets(t2, px, None)            # audit 无 fees → 费率兜底
     assert fill2["sell_amount"] == 1500000.0
     assert fill2["fees"] == 0.0005 * 1500000.0
     assert int(a.vol["000001"]) == 150000
-    assert int(a.avail["000001"]) == 150000
+    assert int(a.avail["000001"]) == 0                # T+1: 当日买入, 卖出后可用仍为 0
     assert a.cash == 1e7 - 5000000.0 - 150.0 + 1500000.0 - 750.0
 
 
@@ -1013,7 +1013,7 @@ def test_account_from_real_and_offtable_holdings(shadow):
     assert int(a.vol["600000"]) == 2000
     assert int(a.avail["600000"]) == 1000                 # T+1: 本档买入不可用
     assert int(a.vol["000001"]) == 1000
-    assert int(a.avail["000001"]) == 1000                 # min(新1000, 券商cap1500)
+    assert int(a.avail["000001"]) == 500                  # T+1: 期初可用1500 - 卖1000
     assert fill["n_positions"] == 3
     assert a.cash == 300_000.0 + 5000.0 - 10000.0 - 0.0005 * 15000.0
     # 余额不可用 → raise(调用方顺延重试, 绝不拿空账户当真实账本)
@@ -1444,3 +1444,37 @@ def test_minagg_local_resume_with_frozen_work(tmp_path, failure):
     assert frozen == (["100900"] if failure == "cut" else ["100700","100900"])
     assert calls == ["100600", *frozen]
     assert len(starts)==2 and sorted(windows)==[("v1","094500"),("v2","000000_094500")]
+
+
+def test_eileen_shadow_t1_available():
+    """T+1 回归(2026-12-24 实锤 7 笔违规卖出 14.2 万):
+    买入永不增加可用; 当日新买票(不在期初 cap 表)全天可用为 0;
+    期初真实持仓受券商可用约束, 卖出递减可用, 买回不恢复。"""
+    pd = pytest.importorskip("pandas")
+    from quant_platform.inference.eileen_shadow import _Account
+
+    def targets(rows):
+        return pd.DataFrame(rows, columns=["code", "target_volume", "buy_volume", "sell_volume"])
+
+    px = pd.Series({"600001": 10.0, "300002": 5.0})
+    a = _Account("test", 1_000_000.0)
+    a.vol = pd.Series({"600001": 1000.0})
+    a.cap = pd.Series({"600001": 800.0})   # 券商可用 800(冻结 200)
+    a.avail = a.cap.copy()
+    a.last = pd.Series({"600001": 10.0})
+
+    # 档1: 期初票再买 200, 新票 300002 买 500
+    a.apply_targets(targets([["600001", 1200, 200, 0], ["300002", 500, 500, 0]]), px)
+    assert a.vol["600001"] == 1200 and a.avail["600001"] == 800   # 买入不加可用, 仍受 cap
+    assert a.vol["300002"] == 500 and a.avail["300002"] == 0      # 当日新买 → 可用 0
+
+    # 档2: 期初票卖 300 → 可用 500; 全清后买回 → 可用仍 0(当日买回不可卖)
+    a.apply_targets(targets([["600001", 900, 0, 300]]), px)
+    assert a.avail["600001"] == 500
+    a.apply_targets(targets([["600001", 1100, 200, 0]]), px)
+    assert a.vol["600001"] == 1100 and a.avail["600001"] == 500   # 买回不恢复可用
+
+    # 档3: 传入推理的快照里, 新票可用必须为 0 (旧 bug: 11400 泄漏)
+    ctx = a.context("20261224", "145000", px, {})
+    snap = ctx.positions.set_index("code")["available_volume"]
+    assert snap["300002"] == 0 and snap["600001"] == 500

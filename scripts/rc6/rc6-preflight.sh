@@ -9,7 +9,7 @@ platform="${2:-/app/quant_platform/live_engine}"
 entry="${3:-/app/entrypoint.sh}"
 (
     cd "$bundle"
-    echo '19b7162c45f3d14db1da74a80fe43b0840df56a4223ffb1ca747b32373b05ff4  SHA256SUMS.txt' | sha256sum -c -
+    echo 'de1c220b3bec496edc38ccaee941d6b48170b44b566c799ffaa87b61bf423f94  SHA256SUMS.txt' | sha256sum -c -
     sha256sum -c SHA256SUMS.txt --quiet
 )
 contains() {
@@ -17,6 +17,10 @@ contains() {
 }
 test -x "$collector" || { echo 'FAIL collector binary not executable' >&2; exit 1; }
 contains "$collector" 'CUTS_UNAVAILABLE'
+contains "$platform/minagg_stream.py" 'PARTIAL_WINDOW'
+contains "$platform/../inference/eileen_shadow.py" '_publish_shadow_report'
+contains "$bundle/stream_producer.py" 'FrozenMinuteBlocked'
+contains "$bundle/minute_store.py" 'MAX_FAILED_STOCKS = 20'
 contains "$platform/minagg_stream.py" 'stage=resume_frozen'
 contains "$platform/minagg_stream.py" 'len(counts[key]) < len(parts)'
 contains "$platform/native_engine.py" '.csv.ready'
@@ -73,4 +77,3 @@ with tempfile.TemporaryDirectory(prefix='.rc6-spawn-',dir=os.environ.get('MINAGG
         check(len(producer.pids)==1,'worker failed to initialize')
 print('RC6_PREFLIGHT_OK 241 labels, 326 features, spawn OK')
 PY
-

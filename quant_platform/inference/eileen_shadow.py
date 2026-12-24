@@ -202,13 +202,14 @@ class _Account:
         # 账本全量保留: 不在本表里的既有持仓(真实初始化带入的宇宙外票)不丢
         vol = dict(self.vol)
         vol.update(new_leg.to_dict())
-        # A 股 T+1: 可用 = min(新持仓, 本档前持仓) —— 本档买入不可卖;
-        # 真实初始化再受券商可用 self.cap 约束(冻结/锁定股整日不可动)
-        basis = old.copy()
-        if len(self.cap):
-            cap = self.cap.reindex(t["code"])
-            basis = pd.concat([basis, cap], axis=1).min(axis=1)
-        avail_leg = pd.concat([new_leg, basis], axis=1).min(axis=1)
+        # A 股 T+1: 可用 = min(新持仓, 本档前可用) —— 买入永不增加可用;
+        # 本档前可用从初始化(真实账户=券商可用 cap)起只减不增, 当日任何档位买入
+        # (含期初不持有的新票)都不会漏进可用。2026-12-24 实锤旧实现两缺陷:
+        # ① basis 用"本档前持仓", 09:30 买的票 10:30 档即变可用(跨档泄漏);
+        # ② 当日新买票不在 cap 表 → reindex NaN 被 min(axis=1) 跳过, 兜底失效
+        # (603167 全天违规卖出 7 笔 14.2 万, 详见 scripts/rc6/feedback-20261224.md)。
+        basis = self.avail.reindex(t["code"]).fillna(0.0)
+        avail_leg = (basis - sell).clip(lower=0.0)   # 买入不增可用, 卖出递减
         av = dict(self.avail)
         av.update(avail_leg.to_dict())
         self.vol = pd.Series(vol, dtype="float64")
