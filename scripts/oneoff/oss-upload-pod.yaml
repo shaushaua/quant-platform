@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: oss-upload-rc63
+  namespace: quant
+  labels:
+    app: oss-upload-rc63
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    quant.lianghua.io/dev: "true"
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: dev
+      effect: NoSchedule
+  containers:
+    - name: upload
+      image: 172.24.99.176:5000/quant-platform/combined-engine:latest
+      command: ["sleep", "3600"]
+      envFrom:
+        - secretRef:
+            name: quant-secrets
+      resources:
+        requests: {cpu: "100m", memory: "512Mi"}
+        limits: {memory: 2Gi}
