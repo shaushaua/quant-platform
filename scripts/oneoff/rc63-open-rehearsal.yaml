@@ -1,0 +1,120 @@
+# RC6.3 明早盘前调仓预演 — open_precompute 载体(只算 targets, push=False 不推单)
+# 输出隔离: FACTOR_OUTPUT_PATH=/tmp/rehearsal-factors (绝不污染 /data/factors)
+# prev_day 因子: OSS 优先(12-24 daily 已上传), 本地兜底不可用(隔离目录无历史)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rc63-open-rehearsal
+  namespace: quant
+  labels:
+    app: rc63-open-rehearsal
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    quant.lianghua.io/dev: "true"
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: dev
+      effect: NoSchedule
+  containers:
+    - name: runner
+      image: 172.24.99.176:5000/quant-platform/combined-engine:latest
+      imagePullPolicy: Always
+      workingDir: /app
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          mkdir -p /tmp/rehearsal-factors /tmp/empty_shm /tmp/tree_model_cache
+          python -u -m quant_platform.live_engine.native_engine 2>&1 | tee /tmp/open_rehearsal.log
+          echo "engine exited rc=$?"
+      resources:
+        limits:
+          cpu: "10"
+          memory: 18Gi
+        requests:
+          cpu: "1"
+          memory: 4Gi
+      env:
+        - name: TZ
+          value: Asia/Shanghai
+        - name: TRADING_DAY
+          value: "20261225"
+        - name: COMPUTE_SCHEDULES
+          value: open_precompute
+        - name: OPEN_POSITION_PRECOMPUTE_TRIGGER_TIME
+          value: "19:50"
+        - name: FACTOR_OUTPUT_PATH
+          value: /tmp/rehearsal-factors
+        - name: MINAGG_STREAM_ENABLED
+          value: "0"
+        - name: NATIVE_SHM_DIR
+          value: /tmp/empty_shm
+        - name: FACTOR_MODULE
+          value: quant_platform.strategies.protected_eillen_intraday_strategy
+        - name: DAILY_FACTOR_MODULE
+          value: quant_platform.strategies.protected_eillen_strategy_v2
+        - name: DAILY_USE_MULTI_CODE
+          value: "true"
+        - name: END_TIMES
+          value: "150000"
+        - name: IDX_CONS_CODES
+          value: "000300,000905,000852,000985,932000"
+        - name: INFERENCE_MODULE
+          value: quant_platform.inference.tree_model_orders
+        - name: TRADING_UNIVERSE_MODULE
+          value: quant_platform.inference.trading_universe
+        - name: TRADING_UNIVERSE_EXCLUDE_CODES
+          value: "603221"
+        - name: TREE_MODEL_STRATEGY_NAME
+          value: tree_model
+        - name: TREE_MODEL_OSS_CACHE_DIR
+          value: /tmp/tree_model_cache
+        - name: PORTFOLIO_CONTEXT_MODULE
+          value: quant_platform.broker.order_context
+        - name: OPTIMIZER_MAX_TURNOVER
+          value: "0.35"
+        - name: OPTIMIZER_INDUSTRY_EXPOSURE_TOL
+          value: "0.05"
+        - name: OPTIMIZER_INDUSTRY_EXPOSURE_TOL_FALLBACKS
+          value: "0.08,0.10,0.15,0.20,0.30"
+        - name: FACTOR_WORKERS
+          value: "8"
+        - name: USE_PERSISTENT_POOL
+          value: "true"
+        - name: ENGINE_MODE
+          value: native
+        - name: BROKER_TYPE
+          value: atx
+        - name: ORDER_GATEWAY_TIMEOUT
+          value: "10"
+        - name: ORDER_POSITION_MAX_STALE_SECONDS
+          value: "15"
+        - name: ORDER_DEFAULT_STRATEGY
+          value: quant_platform
+        - name: OSS_ENDPOINT
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_ENDPOINT}}
+        - name: OSS_ACCESS_KEY_ID
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_ACCESS_KEY_ID}}
+        - name: OSS_ACCESS_KEY_SECRET
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_ACCESS_KEY_SECRET}}
+        - name: OSS_DATA_BUCKET
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_DATA_BUCKET}}
+        - name: MYSQL_HOST
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_HOST}}
+        - name: MYSQL_PORT
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_PORT}}
+        - name: MYSQL_USER
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_USER}}
+        - name: MYSQL_PASSWORD
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_PASSWORD}}
+        - name: MYSQL_DATABASE
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_DATABASE}}
+        - name: ORDER_GATEWAY_URL
+          value: http://172.24.99.176:8080
+        - name: ORDER_GATEWAY_TOKEN
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: ORDER_GATEWAY_TOKEN}}
+        - name: BROKER_ACCOUNT_ID
+          value: "501000119118"
+        - name: CSI2000_GATEWAY_URL
+          value: http://172.24.99.176:8080/yinhe
