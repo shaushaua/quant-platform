@@ -629,9 +629,10 @@ def test_boundary_snapshot_rescans_until_complete():
     incomplete = {k[0]: "/a", k[1]: "/b"}
     complete = {**incomplete, k[2]: "/c"}
     with mock.patch.object(ms, "_scan_pool_files", side_effect=[incomplete, incomplete, complete]), \
-            mock.patch.object(ms, "_boundary_counts", return_value={"cnt": 1}) as bc, \
+            mock.patch.object(ms, "_boundary_counts", return_value=({"cnt": 1}, {"id": 2})) as bc, \
             mock.patch.object(ms.time, "sleep") as sl:
-        files, counts = ms._boundary_snapshot("/any", {"600000.SH"})
+        files, counts, ids = ms._boundary_snapshot("/any", {"600000.SH"}, "20240102", "093100")
+    assert ids == {"id": 2} and bc.call_args[0][2:] == ("20240102","093100")
     assert files == complete and counts == {"cnt": 1}
     assert sl.call_count == 2 and bc.called
     # counts 键必须是 (code,kind) 元组集(2026-12-18 双实锤: 传裸代码集 → counts 恒空)
@@ -1333,3 +1334,113 @@ def test_fork_workers_die_with_parent_kill9():
     time.sleep(2)
     assert all(_state(k) in ("Z", "GONE") for k in kids), \
         [(_state(k)) for k in kids]
+
+
+def test_minagg_rollover_and_delayed_ledger(tmp_path):
+    """A future empty suffix must not close a part which can still grow."""
+    import struct
+    from quant_platform.data import native_shm_reader as sh
+    from quant_platform.live_engine import minagg_stream as ms
+    key = ("600006.SH", sh.KIND_DEAL)
+    files = [tmp_path / ("quant_deal_600006_XSHG" + s + ".mmap")
+             for s in ("", "_part001", "_part002")]
+    cuts = tmp_path / ".minagg-cuts"
+    cuts.mkdir()
+    ledgers = []
+    for f, n, first, second in zip(files, (2,2,1), (1,0,0), (2,1,0)):
+        cols = sh.COLS_BY_KIND[key[1]]
+        f.write_bytes(struct.pack("<8Q", sh.SHM_MAGIC, sh.SHM_VERSION,
+                                  key[1], 2, cols, n, 20240102, 6)
+                      + struct.pack("<d", 34259.8) * (n*cols))
+        st = f.stat()
+        data = struct.pack("<8Q",0x4d41474743555431,20240102,st.st_dev,st.st_ino,
+                           n,first+1,second+1,n+1).ljust(4096, b"\0")
+        ledgers.append(data)
+        if f != files[-1]:
+            (cuts/f.name).write_bytes(data)
+    sleeps = []
+    def finish_init(wait):
+        sleeps.append(wait)
+        (cuts/files[-1].name).write_bytes(ledgers[-1])
+    with mock.patch.object(ms.time, "sleep", side_effect=finish_init):
+        for label, expected in (("093100",[1]),("093200",[2,1]),("093300",[2,2,1])):
+            curr = {key: files[:]}
+            counts, ids = ms._boundary_counts(curr,{key},"20240102",label)
+            assert counts[key] == expected
+            assert curr[key] == files[:len(expected)]
+            assert len(ids[key]) == len(expected)
+    assert len(sleeps) == 1
+
+    for missing_files in ([files[1]], [files[0], files[2]]):
+        with pytest.raises(RuntimeError, match="MISSING_SHM_PART"):
+            ms._boundary_counts({key: missing_files}, {key}, "20240102", "093300")
+        missing = {}
+        ms._boundary_counts({key: missing_files}, {key}, "20240102", "093300", missing)
+        assert missing[key[0]].startswith("MISSING_SHM_PART")
+
+
+@pytest.mark.parametrize("failure", [None, "read", "stock", "cut"])
+def test_minagg_local_resume_with_frozen_work(tmp_path, failure):
+    from types import SimpleNamespace
+    from contextlib import ExitStack
+    from quant_platform.live_engine import minagg_stream as ms
+    day = "20240102"
+    folder = tmp_path/day
+    for name in ("minutes","snapshots","capturing"):
+        (folder/name).mkdir(parents=True)
+    (folder/"universe.json").touch()
+    (folder/"snapshots"/"100600.json").touch()
+    (folder/"capturing"/"100700.json").touch()
+    # 10:08 has no capture authorization. Do not invent a snapshot.
+    (folder/"minutes"/"094500.arrow").touch()
+    store = SimpleNamespace(codes=("600006.SH",),file=lambda label:folder/"minutes"/(label+".arrow"))
+    labels = ("094500","100600","100700","100800","100900")
+    calls, starts, frozen, windows, attempts = [], [], [], [], []
+    class Blocked(RuntimeError):
+        failed = {"600006.SH": "sequence reversal"}
+    def freeze(store, label, *args, **kwargs):
+        attempts.append(label)
+        if label == "100700" and (failure == "cut" or (failure == "read" and attempts.count(label) == 1)):
+            raise FileNotFoundError("missing SHM part")
+        frozen.append(label)
+    class Probe:
+        workers = ()
+        def __init__(self,*args,**kwargs):
+            starts.append(1)
+        def close(self):
+            pass
+        def produce(self,label):
+            calls.append(label)
+            if failure == "stock" and label == "100600":
+                raise Blocked()
+            return dict(workers=1,seconds=0.,compute=0.)
+    def window(kind, label):
+        windows.append((kind,label))
+        p = tmp_path/day/kind/(label+".parquet")
+        p.parent.mkdir(exist_ok=True)
+        p.touch()
+    clock = iter([ms.pd.Timestamp("2024-01-02 10:08:30")])
+    with ExitStack() as stack:
+        stack.enter_context(mock.patch.dict(os.environ, TRADING_DAY=day,
+            MINAGG_STREAM_ROOT=str(tmp_path), EILEEN_LIVE_WINDOWS=str(tmp_path),
+            FACTOR_OUTPUT_PATH=str(tmp_path), MINAGG_STREAM_NICE="0"))
+        for obj, attr, val in [
+            (os,"setsid",lambda:None), (os,"getsid",lambda pid:os.getpid()),
+            (os,"getpgrp",os.getpid), (ms,"_install_exit_reaper",lambda:None),
+            (ms,"_acquire_instance_lock",lambda root:1), (ms,"_setup_bundle",lambda:None),
+            (ms,"_pool_codes",mock.Mock(side_effect=AssertionError("OSS called"))),
+            (ms,"_paused",lambda:False), (ms,"_alert",lambda *a:None),
+            (ms,"_now",lambda:next(clock,ms.pd.Timestamp("2024-01-02 10:10:00"))),
+            (ms,"SNAP_STOPS",("094500",)), (ms,"_boundary_snapshot",lambda *a:({},{},{})),
+            (ms,"_publish_v1_snapshot",lambda d,s,r,**kw:window("v1",s)),
+            (ms,"_publish_v2_window",lambda *a:window("v2",a[-2]+"_"+a[-1]))]:
+            stack.enter_context(mock.patch.object(obj,attr,val))
+        stack.enter_context(mock.patch.dict(sys.modules, {
+            "stream_producer":SimpleNamespace(Producer=Probe, FrozenMinuteBlocked=Blocked),
+            "minute_store":SimpleNamespace(LABELS=labels,MinuteStore=lambda *a:store,put_json=lambda *a:None),
+            "freeze":SimpleNamespace(record_frozen=freeze)}))
+        assert ms._main_session() == int(failure in ("stock", "cut"))
+    assert attempts.count("100700") == {"read": 2, "cut": 4}.get(failure, 1)
+    assert frozen == (["100900"] if failure == "cut" else ["100700","100900"])
+    assert calls == ["100600", *frozen]
+    assert len(starts)==2 and sorted(windows)==[("v1","094500"),("v2","000000_094500")]

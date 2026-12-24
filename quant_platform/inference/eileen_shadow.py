@@ -30,6 +30,7 @@ PublishedWindows 只读消费(文件名即完整区间确认)。
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import logging
 import os
@@ -125,6 +126,8 @@ class _Account:
         余额不可用(空/为零)直接 raise —— 调用方让档位顺延重试, 绝不拿空账户
         当真实账本。"""
         pos = ctx.positions
+        if getattr(ctx, "meta", {}).get("positions_stale") is True:
+            raise ValueError("eileen stale or mismatched account snapshot")
         a = cls(account_id, 0.0)
         if pos is not None and not pos.empty:
             codes = pos["code"].astype(str).str.split(".").str[0].str.zfill(6)
@@ -132,7 +135,7 @@ class _Account:
             ac = "available_volume" if "available_volume" in pos.columns else "available_qty"
             vol = pd.to_numeric(pos.get(vc, 0), errors="coerce").fillna(0.0)
             av = pd.to_numeric(pos.get(ac, vol), errors="coerce")
-            last = pd.to_numeric(pos.get("last_price", pd.Series(dtype=float)), errors="coerce")
+            last = pd.to_numeric(pos.get("last_price", pd.Series(index=pos.index, dtype=float)), errors="coerce")
             a.vol = pd.Series(vol.to_numpy(), index=codes)
             a.cap = pd.Series(np.minimum(av.fillna(vol), vol).to_numpy(), index=codes)
             a.last = pd.Series(last.fillna(0.0).to_numpy(), index=codes)
@@ -155,11 +158,21 @@ class _Account:
 
         codes = self.vol.index.tolist()
         if codes:
-            price = px.reindex(codes).fillna(self.last.reindex(codes)).fillna(0.0)
+            price = px.reindex(codes)
+            missing = price.isna()
+            if missing.any():
+                # A prior holding mark must never become a tradable quote.
+                price = price.where(~missing, self.last.reindex(codes))
+                logger.warning("[eileen-shadow] MARK_ONLY %s %s %s %s", day, clock, self.id,
+                               price.index[missing].tolist())
+            if not (np.isfinite(price) & price.gt(0)).all():
+                raise ValueError("eileen unpriced holding")
             mv = float((self.vol.reindex(codes).astype(float) * price).sum())
             pos = pd.DataFrame({"code": codes,
                                 "current_volume": self.vol.reindex(codes).astype("int64").to_numpy(),
                                 "available_volume": self.avail.reindex(codes).fillna(0).astype("int64").to_numpy()})
+            if missing.any():
+                pos["last_price"] = price.to_numpy()
         else:
             mv, pos = 0.0, pd.DataFrame({"code": pd.Series(dtype="str"), "current_volume": pd.Series(dtype="int64"),
                                          "available_volume": pd.Series(dtype="int64")})
@@ -202,9 +215,8 @@ class _Account:
         self.vol = self.vol[self.vol > 0]
         self.avail = pd.Series(av, dtype="float64").reindex(self.vol.index).fillna(0.0)
         last_leg = pd.Series(price, index=t["code"].values)
-        self.last = self.last.copy()
-        self.last.update(last_leg[last_leg > 0])
         self.last = self.last.reindex(self.vol.index)
+        self.last.update(last_leg[np.isfinite(last_leg) & (last_leg > 0)])
         self.cash += sell_amount - buy_amount - fees
         return dict(buy_amount=buy_amount, sell_amount=sell_amount, fees=fees,
                     n_positions=int(len(self.vol)), cash=self.cash)
@@ -697,7 +709,9 @@ def run_eileen_shadow_tick(engine) -> None:
 
     if _STATE.get("day") != td:
         _STATE.update({"day": td, "done_all": set(), "accts": {},
-                       "uni": None, "uni_day": None})
+                       "uni": None, "uni_day": None, "pending": {}, "reports": {},
+                       "open_tables": None, "open_held": None, "retry_at": 0.0,
+                       "no_trade": {}})
         _STATE.setdefault("service", None)  # 会话服务跨日保留(自管换日清理)
 
     try:
@@ -719,152 +733,216 @@ def run_eileen_shadow_tick(engine) -> None:
             if _auction_revise(engine, td):
                 _STATE["auction_day"] = td
 
-    from datetime import timedelta
-
-    label = None
-    for c in clocks:
-        hh, mm = int(c[:2]), int(c[2:4])
-        fire_at = now.replace(hour=hh, minute=mm, second=0, microsecond=0) + timedelta(seconds=_clock_delay(c))
-        if now < fire_at:
-            break
-        if c in _STATE.get("done_all", set()):
-            continue
-        label = c
-        break
-
-    if label is None:
-        _maybe_retry(svc, td)
-        return
-    from ..live_engine.pause_switch import new_factor_paused
-    paused, _why = new_factor_paused("eileen_shadow")
-    if paused:
-        _STATE.setdefault("done_all", set()).add(label)
-        return
-
     if not _RUNNING.acquire(blocking=False):
         if time.time() - _STATE.get("busy_alert_at", 0.0) > 600:
             _STATE["busy_alert_at"] = time.time()
-            _alert("[eileen-shadow] 档位延迟", f"{td} {label}: 上一档仍在推理")
+            _alert("[eileen-shadow] 档位延迟", f"{td}: 上一档仍在推理")
         return
     try:
+        # Local summaries may be retried independently of subsequent decisions.
+        for label in tuple(_STATE.get("reports", {})):
+            _publish_shadow_report(td, label)
+        _run_due_slot(engine, td, now, clocks, svc, windows)
+    finally:
+        _RUNNING.release()
+
+
+def _run_due_slot(engine, td, now, clocks, svc, windows):
+    from datetime import timedelta
+    from ..live_engine.pause_switch import new_factor_paused
+
+    done = _STATE.setdefault("done_all", set())
+    pending = _STATE.setdefault("pending", {})
+    reports = _STATE.setdefault("reports", {})
+    due = []
+    for c in clocks:
+        hh, mm = int(c[:2]), int(c[2:4])
+        fire_at = now.replace(hour=hh, minute=mm, second=0, microsecond=0) + timedelta(seconds=_clock_delay(c))
+        if now >= fire_at and c not in done and c not in reports:
+            due.append(c)
+    if not due:
+        _maybe_retry(svc, td)
+        return
+    for label in due:
+        state = pending.get(label, {})
+        # A returned plan may still need its two account updates. Never replace it.
+        if "tables" in state:
+            break
+        opening_expired = (label == "093000" and label in pending and
+                           now >= now.replace(hour=9, minute=30, second=0, microsecond=0))
+        closed = now >= now.replace(hour=15, minute=0, second=0, microsecond=0)
+        if label != due[-1] or opening_expired or (closed and label in pending):
+            pending.pop(label, None)
+            done.add(label)
+            _alert("[eileen-shadow] 档位过期，未交易", f"{td} {label}")
+            continue
+        break
+    else:
+        _maybe_retry(svc, td)
+        return
+    if "tables" not in state:
+        if new_factor_paused("eileen_shadow")[0]:
+            done.add(label)
+            pending.pop(label, None)
+            return
+        pending[label] = state
         status_day, phase = svc.status
         if (status_day, phase) != (td, "ready"):
-            # 不标记 done: preparing 中就等下一分钟 tick 重试(准备偶发超时不应
-            # 永久跳档); failed 会由 _maybe_retry 每 5 分钟重试。告警 10 分钟限频。
+            _maybe_retry(svc, td)
             if time.time() - _STATE.get("not_ready_alert_at", 0.0) > 600:
                 _STATE["not_ready_alert_at"] = time.time()
                 _alert("[eileen-shadow] 会话未就绪",
                        f"{td} {label}: status=({status_day},{phase}) —— 档位顺延等准备完成")
             return
-        uni = _universe(td, engine)
-        if uni is None or uni.empty:
-            _alert("[eileen-shadow] 股票池为空", f"{td}: T-1 000985 成分读取失败")
-            _STATE.setdefault("done_all", set()).add(label)
-            return
-        limits = getattr(engine, "_daily_limit_prices", None) or {}
-        if not limits:
-            limits = _fallback_limits(td)
-        limits = _filter_a_share(limits)
-        accts = _STATE.setdefault("accts", {})
-        if _flag("EILEEN_SHADOW_REAL_HOLDINGS") and _STATE.get("real_init_day") != td:
-            _init_real_accounts(engine, td, label, accts)   # 失败 raise → 顺延/告警
-        for p in PRODUCTS:
-            accts.setdefault(p, _Account(f"eileen-shadow-{p}",
-                                         _env_float(f"EILEEN_SHADOW_CASH_{p}", 2e7 if p == "000985" else 1e7)))
-        # 行情: 实时快照优先; 有实时行情时, 无报价的持仓/宇宙票用 T-1 收盘补价
-        # 并标记 frozen(停牌冻结: 只估值不交易 —— 13:02 档 688311 无价持仓死档
-        # 的根治)。快照整体为空(盘前/夜间)走 T-1 全量兜底 = 开盘基准档设计语义,
-        # 不做涨跌停/停牌判定(昨收=昨停板不代表今开盘)。
-        snap_px = _px_series(engine._snapshot_latest_prices() or {})
-        frozen: set = set()
-        if len(snap_px):
-            px, px_src = snap_px, "实时快照"
-            need = set(uni["code"].astype(str))
+    try:
+        if "inputs" not in state:
+            accts = _STATE.setdefault("accts", {})
+            if _flag("EILEEN_SHADOW_REAL_HOLDINGS") and _STATE.get("real_init_day") != td:
+                _init_real_accounts(engine, td, label, accts)   # 失败 raise → 顺延/告警
             for p in PRODUCTS:
-                need |= {str(c) for c in accts[p].vol.index}
-            fb = _fallback_close_prices(td)
-            miss = sorted(c for c in need if c not in px.index and fb.get(c, 0) > 0)
-            if miss:
-                px = pd.concat([px, fb.reindex(miss)])
-                frozen = set(miss)
-                logger.info("[eileen-shadow] 停牌冻结估值: %d 只用 T-1 收盘(%s…)",
-                            len(miss), ",".join(miss[:5]))
-        else:
-            px = _fallback_close_prices(td)
-            px_src = "T-1收盘兜底" if len(px) else "空(无行情)"
-        contexts = {p: accts[p].context(td, label, px, limits) for p in PRODUCTS}
+                accts.setdefault(p, _Account(f"eileen-shadow-{p}",
+                                             _env_float(f"EILEEN_SHADOW_CASH_{p}", 2e7 if p == "000985" else 1e7)))
+            # 行情: 实时快照优先; 有实时行情时, 无报价的持仓/宇宙票用 T-1 收盘补价
+            # 并标记 frozen(停牌冻结: 只估值不交易 —— 13:02 档 688311 无价持仓死档
+            # 的根治)。快照整体为空(盘前/夜间)走 T-1 全量兜底 = 开盘基准档设计语义,
+            # 不做涨跌停/停牌判定(昨收=昨停板不代表今开盘)。
+            if "snap_px" not in state:
+                snap_px = _px_series(engine._snapshot_latest_prices() or {})
+                if label != "093000" and snap_px.empty:
+                    raise ValueError("eileen quotes unavailable")
+                limits = getattr(engine, "_daily_limit_prices", None) or _fallback_limits(td)
+                state.update(snap_px=snap_px, limits=deepcopy(_filter_a_share(limits)))
+            snap_px, limits = state["snap_px"], state["limits"]
+            uni = _universe(td, engine)
+            if uni is None or uni.empty:
+                _alert("[eileen-shadow] 股票池为空，顺延重试", f"{td} {label}: T-1 000985")
+                return
+            frozen: set = set()
+            if len(snap_px):
+                px, px_src = snap_px, "实时快照"
+                need = set(uni["code"].astype(str))
+                for p in PRODUCTS:
+                    need |= {str(c) for c in accts[p].vol.index}
+                fb = _fallback_close_prices(td)
+                miss = sorted(c for c in need if c not in px.index and fb.get(c, 0) > 0)
+                if miss:
+                    px = pd.concat([px, fb.reindex(miss)])
+                    frozen = set(miss)
+                    logger.info("[eileen-shadow] 停牌冻结估值: %d 只用 T-1 收盘(%s…)",
+                                len(miss), ",".join(miss[:5]))
+            else:
+                px = _fallback_close_prices(td)
+                px_src = "T-1收盘兜底" if len(px) else "空(无行情)"
+            for acct in accts.values():
+                frozen.update(c for c in acct.vol.index if c not in px)
+            contexts = {p: accts[p].context(td, label, px, limits) for p in PRODUCTS}
 
-        t0 = time.time()
-        tables = svc.run_slot(label, uni, contexts,
-                              read_v1=windows.read_v1, read_v2=windows.read_v2)
-        seconds = round(time.time() - t0, 1)
-        _STATE.setdefault("done_all", set()).add(label)
-
-        def _audit_line(a: dict) -> str:
-            keys = ("plan_id", "total_planned", "released", "post_cash", "cash_ratio",
-                    "risk_breach", "max_risk_excess", "solver_warning", "lp_failed",
-                    "exit_requested", "exit_planned", "exit_pending")  # v27 清仓统计(计划口径)
-            return " ".join(f"{k}={a.get(k)}" for k in keys if a.get(k) is not None)
-
-        lines = [f"{td} {label} 用时{seconds}s 池{len(uni)} 有价{len(px)}({px_src})"
-                 + (" 冻结%d只" % len(frozen) if frozen else "")
-                 + ("" if _flag("EILEEN_SHADOW_DRY_RUN", "1") else " ⚠DRY_RUN=0")]
-        summary_accts = {}
-        out_clock_dir = _work_dir(engine) / "products" / f"{td}_{label}"
-        out_clock_dir.mkdir(parents=True, exist_ok=True)
-        held_open: Dict = {}
+            state["inputs"] = uni, contexts, px, px_src, limits, frozen, snap_px
+        uni, contexts, px, px_src, limits, frozen, snap_px = state["inputs"]
+        if "tables" not in state:
+            # A delayed window must not refresh the account, price or universe.
+            t0 = time.time()
+            state["tables"] = svc.run_slot(label, uni, contexts,
+                                           read_v1=windows.read_v1, read_v2=windows.read_v2)
+            state["seconds"] = round(time.time() - t0, 1)
+        tables = state["tables"]
+        original = _STATE["accts"]
+        staged, fills = {}, {}
         for p in PRODUCTS:
             tb = tables[p]
             audit = dict(tb.attrs.get("audit") or {})
-            held_open[p] = accts[p].vol.copy()   # 开盘复核的"未持有"基准(apply 前)
-            blocked: list = []
+            blocked = []
             if len(snap_px):
-                tb, blocked = _execution_gate(tb, px, limits, accts[p].vol, frozen)
-            fill = accts[p].apply_targets(tb, px, audit)
-            gate = _write_dryrun(out_clock_dir, p, tb, blocked, px)
-            pos = tb["position"].astype(float)
-            lines.append(
-                f"{p}: {len(tb)}行 非零{int((pos > 0).sum())} 权重和{pos.sum():.4f} 最大{pos.max():.4f} "
-                f"买{fill['buy_amount']:.0f} 卖{fill['sell_amount']:.0f} 费{fill['fees']:.0f} "
-                f"总资产{accts[p].total:.0f} 持{fill['n_positions']}只 现金{fill['cash']:.0f}"
-                + (f" 拦{sum(gate['blocked'].values())}腿{gate['blocked']}" if gate["blocked"] else "")
-                + f" | {_audit_line(audit)}")
-            summary_accts[p] = {"total": round(accts[p].total, 2), "cash": round(accts[p].cash, 2),
-                                "n_positions": int(len(accts[p].vol)),
-                                "buy_amount": fill["buy_amount"], "sell_amount": fill["sell_amount"],
-                                "fees": fill["fees"], "audit": audit,
-                                "real": accts[p].real, "gate": gate}
-            if audit.get("risk_breach") or audit.get("lp_failed") or audit.get("solver_warning"):
-                logger.warning("[eileen-shadow] %s %s %s audit 异常: %s", td, label, p,
-                               json.dumps(audit, ensure_ascii=False, default=str)[:800])
-        (out_clock_dir / "shadow_summary.json").write_text(
-            json.dumps({"clock": label, "seconds": seconds, "universe": len(uni),
-                        "prices": len(px), "price_src": px_src, "limits": len(limits),
-                        "frozen": sorted(frozen), "real_holdings": _STATE.get("real_init_day") == td,
-                        "dry_run": _flag("EILEEN_SHADOW_DRY_RUN", "1"),
-                        "accounts": summary_accts},
-                       ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+                tb, blocked = _execution_gate(tb, px, limits, original[p].vol, frozen)
+            account = staged[p] = deepcopy(original[p])
+            fills[p] = tb, blocked, account.apply_targets(tb, px, audit), audit
+        # Install both virtual accounts together. From here on only retry I/O.
+        balances = {p: (a.total, a.cash, a.real) for p, a in staged.items()}
+        reports[label] = (engine, state["seconds"], uni, px, px_src, limits, frozen, balances, fills)
+        _STATE["accts"] = staged
         if label == "093000":
-            # 开盘档原始表 + apply 前持仓留存, 供 9:26 竞价复核(_auction_revise)
-            _STATE["open_tables"], _STATE["open_held"] = tables, held_open
-        _alert("[eileen-shadow] " + td + " " + label, "\n".join(lines))
-        _upload_shadow_oss(out_clock_dir, td, label)
+            _STATE["open_tables"] = tables
+            _STATE["open_held"] = {p: original[p].vol.copy() for p in PRODUCTS}
+        pending.pop(label)
     except Exception as exc:
-        # 开盘基准档(全 T-1)提前到 09:15 触发: 会话包从未在 now<09:30 下验证过,
-        # 盘前失败不永久跳档 —— 每分钟顺延重试, 09:30 起恢复原语义(失败标 done)。
-        now_x = datetime.now()
-        if label == "093000" and now_x < now_x.replace(hour=9, minute=30, second=0, microsecond=0):
-            logger.error("[eileen-shadow] %s %s 盘前失败(顺延重试): %s", td, label, exc, exc_info=True)
-            if time.time() - _STATE.get("preopen_fail_alert_at", 0.0) > 600:
-                _STATE["preopen_fail_alert_at"] = time.time()
-                _alert("[eileen-shadow] 开盘档盘前失败(顺延重试)",
-                       f"{td} {label}: {type(exc).__name__}: {str(exc)[:200]} —— 09:30 前每分钟重试")
+        if "tables" in state:
+            logger.exception("[eileen-shadow] plan pending %s %s", td, label)
+            _alert("[eileen-shadow] 已有计划，待恢复双账户", f"{td} {label}: {exc}")
             return
-        _STATE.setdefault("done_all", set()).add(label)
-        logger.error("[eileen-shadow] %s %s 失败: %s", td, label, exc, exc_info=True)
-        _alert("[eileen-shadow] 档位失败", f"{td} {label}: {type(exc).__name__}: {str(exc)[:200]}")
-    finally:
-        _RUNNING.release()
+        if isinstance(exc, ValueError) and str(exc) in ("eileen quotes unavailable", "eileen unpriced holding"):
+            _STATE.setdefault("no_trade", {})[label] = str(exc)
+            logger.warning("[eileen-shadow] NO_TRADE %s %s %s", td, label, exc)
+            _alert("[eileen-shadow] 本档不交易", f"{td} {label}: {exc}")
+        elif (isinstance(exc, (FileNotFoundError, TimeoutError)) or
+              str(exc).startswith("eileen example: V2 not ready through ") or
+              (label == "093000" and now < now.replace(hour=9, minute=30, second=0, microsecond=0))):
+            logger.warning("[eileen-shadow] %s %s 顺延重试: %s", td, label, exc)
+            _alert("[eileen-shadow] 档位顺延重试", f"{td} {label}: {type(exc).__name__}: {str(exc)[:200]}")
+            return
+        else:
+            logger.exception("[eileen-shadow] %s %s 失败", td, label)
+            _alert("[eileen-shadow] 档位失败", f"{td} {label}: {type(exc).__name__}: {str(exc)[:200]}")
+        pending.pop(label, None)
+        done.add(label)
+        return
+    _publish_shadow_report(td, label)
+
+
+def _publish_shadow_report(td, label):
+    try:
+        _write_shadow_report(td, label, *_STATE["reports"][label])
+    except Exception as exc:
+        logger.exception("[eileen-shadow] report pending %s %s", td, label)
+        _alert("[eileen-shadow] 持仓已更新，仅重试写报告", f"{td} {label}: {exc}")
+        return
+    _STATE["reports"].pop(label)
+    _STATE["done_all"].add(label)
+
+
+def _write_shadow_report(td, label, engine, seconds, uni, px, px_src, limits, frozen, balances, fills):
+    def _audit_line(a: dict) -> str:
+        keys = ("plan_id", "total_planned", "released", "post_cash", "cash_ratio",
+                "risk_breach", "max_risk_excess", "solver_warning", "lp_failed",
+                "exit_requested", "exit_planned", "exit_pending")  # v27 清仓统计(计划口径)
+        return " ".join(f"{k}={a.get(k)}" for k in keys if a.get(k) is not None)
+
+    lines = [f"{td} {label} 用时{seconds}s 池{len(uni)} 有价{len(px)}({px_src})"
+             + (" 冻结%d只" % len(frozen) if frozen else "")
+             + ("" if _flag("EILEEN_SHADOW_DRY_RUN", "1") else " ⚠DRY_RUN=0")]
+    summary_accts = {}
+    out_clock_dir = _work_dir(engine) / "products" / f"{td}_{label}"
+    out_clock_dir.mkdir(parents=True, exist_ok=True)
+    for p in PRODUCTS:
+        tb, blocked, fill, audit = fills[p]
+        total, cash, real = balances[p]
+        gate = _write_dryrun(out_clock_dir, p, tb, blocked, px)
+        pos = tb["position"].astype(float)
+        lines.append(
+            f"{p}: {len(tb)}行 非零{int((pos > 0).sum())} 权重和{pos.sum():.4f} 最大{pos.max():.4f} "
+            f"买{fill['buy_amount']:.0f} 卖{fill['sell_amount']:.0f} 费{fill['fees']:.0f} "
+            f"总资产{total:.0f} 持{fill['n_positions']}只 现金{fill['cash']:.0f}"
+            + (f" 拦{sum(gate['blocked'].values())}腿{gate['blocked']}" if gate["blocked"] else "")
+            + f" | {_audit_line(audit)}")
+        summary_accts[p] = {"total": round(total, 2), "cash": round(cash, 2),
+                            "n_positions": int(fill["n_positions"]),
+                            "buy_amount": fill["buy_amount"], "sell_amount": fill["sell_amount"],
+                            "fees": fill["fees"], "audit": audit,
+                            "real": real, "gate": gate}
+        if audit.get("risk_breach") or audit.get("lp_failed") or audit.get("solver_warning"):
+            logger.warning("[eileen-shadow] %s %s %s audit 异常: %s", td, label, p,
+                           json.dumps(audit, ensure_ascii=False, default=str)[:800])
+    summary = out_clock_dir / "shadow_summary.json"
+    staged = summary.with_suffix(".json.part")
+    staged.write_text(
+        json.dumps({"clock": label, "seconds": seconds, "universe": len(uni),
+                    "prices": len(px), "price_src": px_src, "limits": len(limits),
+                    "frozen": sorted(frozen), "real_holdings": _STATE.get("real_init_day") == td,
+                    "dry_run": _flag("EILEEN_SHADOW_DRY_RUN", "1"),
+                    "accounts": summary_accts},
+                   ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    os.replace(staged, summary)
+    _alert("[eileen-shadow] " + td + " " + label, "\n".join(lines))
+    _upload_shadow_oss(out_clock_dir, td, label)
 
 
 def _maybe_retry(svc, td: str) -> None:
