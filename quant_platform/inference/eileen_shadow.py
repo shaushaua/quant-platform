@@ -1068,15 +1068,21 @@ def _live_legs(tb: pd.DataFrame, ctx, px: pd.Series, limits: Dict,
     sell_v = tr["sell_volume"].to_numpy(dtype="float64")
 
     # 资金护栏: 买入总额 ≤ (可用资金 + 卖出回款) × ratio, 超了等比缩(手数向下)
+    # EILEEN_LIVE_PUSH_FUND_GUARD=0 可关(缺省开, 与老链路 OPEN_POSITION_FUND_GUARD
+    # 同语义)。科创板缩量后必须重查 ≥200 股门槛 —— 否则会发出 140 股这类废单。
     sell_val = float((sell_v * price).sum())
     buy_val = float((buy_v * price).sum())
     ratio = _env_float("EILEEN_LIVE_PUSH_FUND_RATIO", 0.95)
+    guard_on = _env("EILEEN_LIVE_PUSH_FUND_GUARD", "1").strip().lower() \
+        not in {"0", "false", "no", "off"}
     budget = max(0.0, (cash + sell_val) * ratio)
     trimmed = []
-    if buy_val > budget + 0.5:
+    if guard_on and buy_val > budget + 0.5:
         scale = budget / buy_val
-        new_buy = np.where(kcb, np.floor(buy_v * scale),
-                           np.floor(buy_v * scale / 100.0) * 100.0)
+        new_buy = np.where(
+            kcb,
+            np.where(np.floor(buy_v * scale) >= 200, np.floor(buy_v * scale), 0.0),
+            np.floor(buy_v * scale / 100.0) * 100.0)
         trimmed = [(str(c), float(b), float(nb))
                    for c, b, nb in zip(code, buy_v, new_buy) if nb < b - 0.5]
         buy_v = new_buy

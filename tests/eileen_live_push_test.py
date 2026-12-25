@@ -262,3 +262,37 @@ def test_push_tick_expiry_drops_label(monkeypatch):
     assert slot.call_count == 0
     assert es._STATE["live"]["queue"] == {}
     assert any("过期" in str(c.args[0]) for c in al.call_args_list)
+
+
+# ── 护栏对齐老链路: 科创板缩量重查门槛 + 开关 ─────────────────────────
+
+
+def test_guard_zeroes_kcb_buys_below_200_after_scaling():
+    """科创板买缩量后 <200 股 → 剔除(发出去就是废单), 进 guard_trimmed。"""
+    from quant_platform.inference.eileen_shadow import _live_legs
+
+    ctx = _mk_ctx({}, {}, cash=1000)          # 预算 950 元, 想买 350 股×50 = 17500
+    orders, recon = _live_legs(_mk_tb([("688001", 350)]), ctx, PX, LIMITS, set())
+    assert orders.empty
+    assert any(c == "688001" and n == 0.0 for c, _b, n in recon["guard_trimmed"])
+
+
+def test_guard_respects_kcb_min_lot_when_scaling_keeps_leg():
+    """科创板缩量后仍 ≥200 → 保留整数股。"""
+    from quant_platform.inference.eileen_shadow import _live_legs
+
+    ctx = _mk_ctx({}, {}, cash=11000)         # 预算 10450, 想买 350×50=17500
+    orders, _ = _live_legs(_mk_tb([("688001", 350)]), ctx, PX, LIMITS, set())
+    v = orders[orders.side == "buy"].volume.iloc[0]
+    assert 200 <= v <= 350
+    assert v * 50 <= 10450 + 1e-6             # 缩了但保留可委托量(209股)
+
+
+def test_live_guard_can_be_disabled(monkeypatch):
+    from quant_platform.inference.eileen_shadow import _live_legs
+
+    monkeypatch.setenv("EILEEN_LIVE_PUSH_FUND_GUARD", "0")
+    ctx = _mk_ctx({}, {}, cash=1000)
+    orders, recon = _live_legs(_mk_tb([("688001", 350)]), ctx, PX, LIMITS, set())
+    assert orders[orders.side == "buy"].volume.iloc[0] == 350   # 关护栏不缩量
+    assert recon["guard_trimmed"] == []
