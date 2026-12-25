@@ -744,6 +744,8 @@ def run_eileen_shadow_tick(engine) -> None:
         for label in tuple(_STATE.get("reports", {})):
             _publish_shadow_report(td, label)
         _run_due_slot(engine, td, now, clocks, svc, windows)
+        if _live_push_enabled():
+            _live_push_tick(engine, td)
     finally:
         _RUNNING.release()
 
@@ -887,6 +889,8 @@ def _run_due_slot(engine, td, now, clocks, svc, windows):
         done.add(label)
         return
     _publish_shadow_report(td, label)
+    if _live_push_enabled():
+        _live_enqueue(td, label, tables, datetime.now())
 
 
 def _publish_shadow_report(td, label):
@@ -944,6 +948,267 @@ def _write_shadow_report(td, label, engine, seconds, uni, px, px_src, limits, fr
     os.replace(staged, summary)
     _alert("[eileen-shadow] " + td + " " + label, "\n".join(lines))
     _upload_shadow_oss(out_clock_dir, td, label)
+
+
+# ════════════════ 六档实盘下单(2026-12-25 接线) ════════════════
+#
+# 双闸缺一不可(缺省全关, 影子行为不变):
+#   EILEEN_SHADOW_DRY_RUN=0  —— 12-22 预留的"结构性不出单"硬闸, 实盘必须显式置 0
+#   EILEEN_LIVE_PUSH=1       —— 实盘接线开关
+# 推送语义(对齐老链路 positions_to_orders, 并补上它缺的资金护栏):
+#   腿 = 档位目标量 − 实盘持仓(每档现取 broker 快照, 绝不用影子账本)
+#   → 手数取整(主板 100 整; 科创板买 ≥200 整股/卖可零股)
+#   → T+1 卖帽: 卖 ≤ 券商可用量(被剪腿记对账日志, 不再静默)
+#   → 执行闸: 涨停不买/跌停不卖/停牌双拦(复用 _execution_gate)
+#   → 资金护栏: Σ买 ≤ (可用资金 + Σ卖×价) × EILEEN_LIVE_PUSH_FUND_RATIO(缺省0.95),
+#     超了按金额等比缩买单(手数向下取整), 被砍腿记日志 —— 老链路 2026-12-25 实锤
+#     51.5万 缺口的根因(T+1 静默剪卖腿 + 买单无资金上限)在这里从结构上封死。
+# 时序: 093000 档 09:15 算好(全 T-1), 09:30 pinned 推送(推前取实时价重新过闸 =
+#   老链路 9:26 竞价复核语义); 其余档算完即推。145000 档配
+#   EILEEN_SHADOW_DELAY_145000=15 → 14:50:15 推(老链路下线后无撞档)。
+# 幂等: 000985 单号 = 内容哈希(含档位 label, 同档重试同号, 网关去重);
+#   932000 单号 = {prefix}_{td}_{code}_{label[:4]}(batch 后缀, 跨档唯一)。
+# 失败: 档位入队每分钟重试直至 093000 档 09:35 / 其余档 15:00, 过期飞书告警放弃
+#   (下一档会按实盘持仓重新再平衡, 不会错过调仓)。
+
+
+def _live_push_enabled() -> bool:
+    """实盘推送总闸: EILEEN_LIVE_PUSH=1 且 DRY_RUN 显式置 0 才允许。"""
+    if not _flag("EILEEN_LIVE_PUSH"):
+        return False
+    if _flag("EILEEN_SHADOW_DRY_RUN", "1"):
+        if time.time() - _STATE.get("live_cfg_alert_at", 0.0) > 3600:
+            _STATE["live_cfg_alert_at"] = time.time()
+            _alert("[eileen-live] 配置矛盾, 拒绝推单",
+                   "EILEEN_LIVE_PUSH=1 但 EILEEN_SHADOW_DRY_RUN 未显式置 0 —— "
+                   "按影子运行(不出单)。实盘接线需两个开关同时设置。")
+        return False
+    return True
+
+
+def _live_real_ctx(p: str, td: str, label: str):
+    """实盘账户快照(每档现取, 与影子虚拟账本无关)。
+
+    000985: order-gateway /v1/positions+/v1/balance(老链路同一条只读通道);
+    932000: 产品注册表 yinhe 适配器(ACCOUNT_MISMATCH 等接线错误硬中止)。"""
+    if p == "000985":
+        from ..broker.order_context import get_portfolio_context
+
+        ctx = get_portfolio_context(td, label)
+        if not ctx.meta.get("positions_usable"):
+            raise RuntimeError("gateway 持仓不可用(positions_usable=False)")
+        return ctx
+    from .index_product import YinHeBrokerAdapter
+    from .product_registry import load_products_from_env
+
+    spec = next((s for s in load_products_from_env().values()
+                 if s.benchmark_code == "932000"), None)
+    if spec is None:
+        raise RuntimeError("产品注册表无 932000 基准产品(csi2000)")
+    return YinHeBrokerAdapter(spec).get_positions(td)
+
+
+def _live_legs(tb: pd.DataFrame, ctx, px: pd.Series, limits: Dict,
+               frozen: set) -> tuple:
+    """档位目标量 + 实盘快照 → 真实订单腿(手数 → T+1 卖帽 → 执行闸 → 资金护栏)。
+
+    返回 (orders_df[code,side,volume,price], recon)。recon 把三件此前不可见的事
+    全部落账: t1_clip(被 T+1 剪掉的卖腿)/gate_blocked(执行闸拦截)/
+    guard_trimmed(护栏砍掉的买腿)。"""
+    from .interface import PortfolioContext  # noqa: F401 (类型契约标注)
+
+    t = tb.copy()
+    t["code"] = t["code"].astype(str).str.split(".").str[0].str.zfill(6)
+    pos = ctx.positions
+    if pos is not None and not pos.empty:
+        codes = pos["code"].astype(str).str.split(".").str[0].str.zfill(6)
+        vc = "current_volume" if "current_volume" in pos.columns else "qty"
+        ac = "available_volume" if "available_volume" in pos.columns else "available_qty"
+        cur_vol = pd.Series(
+            pd.to_numeric(pos[vc], errors="coerce").fillna(0.0).to_numpy(),
+            index=codes).groupby(level=0).sum()
+        avail = pd.Series(
+            pd.to_numeric(pos[ac], errors="coerce").fillna(0.0).to_numpy(),
+            index=codes).groupby(level=0).sum()
+    else:
+        cur_vol = pd.Series(dtype="float64")
+        avail = pd.Series(dtype="float64")
+    try:
+        cash = float(ctx.account["available_cash"].iloc[0] or 0.0)
+    except Exception:
+        cash = 0.0
+
+    code = t["code"]
+    tgt = pd.to_numeric(t["target_volume"], errors="coerce").fillna(0.0).to_numpy(dtype="float64")
+    cur = code.map(cur_vol).fillna(0.0).to_numpy(dtype="float64")
+    avl = code.map(avail).fillna(0.0).to_numpy(dtype="float64")
+    price = code.map(px).fillna(0.0).to_numpy(dtype="float64")
+    kcb = code.str.startswith(("688", "689")).to_numpy()
+
+    # 无价腿: 不能估值就不能下单(停牌冻结腿有 T-1 价不受影响), 记日志
+    tradable = (price > 0) | (tgt == cur)
+    no_price = [str(c) for c, tr in zip(code, tradable) if not tr]
+    delta = np.where(tradable, tgt - cur, 0.0)
+    buy_v = np.where(delta > 0, delta, 0.0)
+    sell_v = np.where(delta < 0, -delta, 0.0)
+    # 手数: 主板/创业板 100 整; 科创板买 ≥200 整股, 卖可零股全卖
+    buy_v = np.where(kcb, np.where(buy_v >= 200, np.floor(buy_v), 0.0),
+                     np.floor(buy_v / 100.0) * 100.0)
+    theo_sell = np.where(kcb, np.floor(sell_v), np.floor(sell_v / 100.0) * 100.0)
+    # T+1 卖帽: 卖 ≤ 券商可用(2026-12-25 老链路"静默剪卖腿"的对账化)
+    sell_v = np.where(kcb, np.minimum(theo_sell, np.floor(avl)),
+                      np.minimum(theo_sell, np.floor(avl / 100.0) * 100.0))
+    t1_clip = [(str(c), round(float(ts - sv), 2))
+               for c, ts, sv in zip(code, theo_sell, sell_v) if ts > sv + 0.5]
+
+    tr = pd.DataFrame({"code": code, "target_volume": tgt,
+                       "buy_volume": buy_v, "sell_volume": sell_v})
+    tr, blocked = _execution_gate(tr, px, limits, cur_vol, frozen)
+    buy_v = tr["buy_volume"].to_numpy(dtype="float64")
+    sell_v = tr["sell_volume"].to_numpy(dtype="float64")
+
+    # 资金护栏: 买入总额 ≤ (可用资金 + 卖出回款) × ratio, 超了等比缩(手数向下)
+    sell_val = float((sell_v * price).sum())
+    buy_val = float((buy_v * price).sum())
+    ratio = _env_float("EILEEN_LIVE_PUSH_FUND_RATIO", 0.95)
+    budget = max(0.0, (cash + sell_val) * ratio)
+    trimmed = []
+    if buy_val > budget + 0.5:
+        scale = budget / buy_val
+        new_buy = np.where(kcb, np.floor(buy_v * scale),
+                           np.floor(buy_v * scale / 100.0) * 100.0)
+        trimmed = [(str(c), float(b), float(nb))
+                   for c, b, nb in zip(code, buy_v, new_buy) if nb < b - 0.5]
+        buy_v = new_buy
+        buy_val = float((buy_v * price).sum())
+
+    rows = []
+    for i in range(len(tr)):
+        if buy_v[i] > 0:
+            rows.append({"code": str(code.iloc[i]), "side": "buy",
+                         "volume": int(buy_v[i]), "price": float(price[i])})
+        if sell_v[i] > 0:
+            rows.append({"code": str(code.iloc[i]), "side": "sell",
+                         "volume": int(sell_v[i]), "price": float(price[i])})
+    orders = pd.DataFrame(rows, columns=["code", "side", "volume", "price"])
+    recon = {
+        "cash": round(cash, 2), "fund_ratio": ratio, "budget": round(budget, 2),
+        "buy_legs": int((buy_v > 0).sum()), "buy_value": round(buy_val, 2),
+        "sell_legs": int((sell_v > 0).sum()), "sell_value": round(sell_val, 2),
+        "t1_clip": t1_clip,
+        "t1_clip_value": round(float(sum(q * float(px.get(c, 0.0)) for c, q in t1_clip)), 2),
+        "gate_blocked": blocked,
+        "guard_trimmed": [(c, b, n) for c, b, n in trimmed],
+        "guard_trim_value": round(float(sum((b - n) * float(px.get(c, 0.0))
+                                            for c, b, n in trimmed)), 2),
+        "no_price": no_price,
+        "real_positions": int(len(cur_vol)),
+    }
+    return orders, recon
+
+
+def _live_push_slot(engine, td: str, label: str, tables: Dict, out_dir: Path) -> None:
+    """单档实盘推送: 两产品逐个 现取快照 → 出腿 → 推网关 → 落盘对账 → 飞书。
+
+    任一产品快照获取失败整体 raise(调用方入队重试); 推送本身失败
+    (网关拒/HTTP错)由 _push_to_order_gateway / push_orders 内部落日志,
+    重推幂等安全(单号同档不变)。"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for p in PRODUCTS:
+        tb = tables.get(p)
+        if tb is None:
+            continue
+        ctx = _live_real_ctx(p, td, label)
+        # 推送时点行情(093000 档 09:15 的 T-1 价不能用来过 9:30 的闸)
+        px = _px_series(engine._snapshot_latest_prices() or {})
+        frozen: set = set()
+        if len(px):
+            fb = _fallback_close_prices(td)
+            need = {str(c).split(".")[0].zfill(6) for c in tb["code"].astype(str)}
+            miss = sorted(c for c in need if c not in px.index and fb.get(c, 0) > 0)
+            if miss:
+                px = pd.concat([px, fb.reindex(miss)])
+                frozen = set(miss)
+        else:
+            px = _fallback_close_prices(td)
+        limits = getattr(engine, "_daily_limit_prices", None) or _fallback_limits(td)
+        orders, recon = _live_legs(tb, ctx, _px_series(px), _filter_a_share(limits), frozen)
+        if orders.empty:
+            lines.append(f"{p}: 本档无腿(目标≈实盘, 现金{recon['cash']:.0f})")
+            continue
+        if p == "000985":
+            from ..live_engine.native_engine import _push_to_order_gateway
+
+            _push_to_order_gateway(orders, td, label)
+        else:
+            from .index_product import YinHeBrokerAdapter
+            from .product_registry import load_products_from_env
+
+            spec = next((s for s in load_products_from_env().values()
+                         if s.benchmark_code == "932000"), None)
+            if spec is None:
+                raise RuntimeError("产品注册表无 932000 基准产品(csi2000)")
+            o = orders.copy()
+            o["batch_tag"] = label[:4]
+            if not YinHeBrokerAdapter(spec).push_orders(o, td):
+                raise RuntimeError(f"{p} yinhe push_orders ok=False")
+        orders.to_csv(out_dir / f"live_orders_{p}.csv", index=False)
+        (out_dir / f"live_recon_{p}.json").write_text(
+            json.dumps({"clock": label, "product": p, **recon},
+                       ensure_ascii=False, default=str), encoding="utf-8")
+        gb = len(recon["gate_blocked"])
+        lines.append(
+            f"{p}: 推买{recon['buy_legs']}笔{recon['buy_value']/1e4:.1f}万/"
+            f"卖{recon['sell_legs']}笔{recon['sell_value']/1e4:.1f}万 "
+            f"现金{recon['cash']/1e4:.1f}万×{recon['fund_ratio']}"
+            f" | T+1剪{len(recon['t1_clip'])}腿{recon['t1_clip_value']/1e4:.1f}万"
+            f" 闸拦{gb}腿 护栏砍{len(recon['guard_trimmed'])}腿"
+            f"{recon['guard_trim_value']/1e4:.1f}万"
+            + (f" 无价丢{len(recon['no_price'])}腿{recon['no_price'][:5]}" if recon["no_price"] else ""))
+    _upload_shadow_oss(out_dir, td, label)
+    _alert("[eileen-live] " + td + " " + label + " 已推单", "\n".join(lines))
+    logger.info("[eileen-live] %s %s pushed: %s", td, label, " || ".join(lines))
+
+
+def _live_enqueue(td: str, label: str, tables: Dict, now: datetime) -> None:
+    """档位算完入实盘推送队列; 093000 档 pinned 到 09:30(竞价复核后)。"""
+    st = _STATE.setdefault("live", {"queue": {}, "pushed": set()})
+    if label in st["queue"] or label in st["pushed"]:
+        return
+    earliest = now.replace(hour=9, minute=30, second=0, microsecond=0) \
+        if label == "093000" else now
+    st["queue"][label] = {"tables": tables, "earliest": earliest}
+
+
+def _live_push_tick(engine, td: str) -> None:
+    """每分钟 tick: 推送已到时档位; 失败重试, 过期告警放弃(下一档再平衡)。"""
+    st = _STATE.setdefault("live", {"queue": {}, "pushed": set()})
+    now = datetime.now()
+    for label in sorted(list(st["queue"])):
+        if label in st["pushed"]:
+            st["queue"].pop(label, None)
+            continue
+        ent = st["queue"][label]
+        if now < ent["earliest"]:
+            continue
+        hh, mm = (9, 35) if label == "093000" else (15, 0)
+        if now >= now.replace(hour=hh, minute=mm, second=0, microsecond=0):
+            st["queue"].pop(label, None)
+            _alert("[eileen-live] 档位过期未推单",
+                   f"{td} {label}: 推送未在期限内成功, 放弃本档(下一档按实盘持仓再平衡)")
+            continue
+        try:
+            _live_push_slot(engine, td, label, ent["tables"],
+                            _work_dir(engine) / "products" / f"{td}_{label}")
+            st["pushed"].add(label)
+            st["queue"].pop(label, None)
+        except Exception as exc:
+            if time.time() - _STATE.get(f"lp_alert_{label}", 0.0) > 600:
+                _STATE[f"lp_alert_{label}"] = time.time()
+                _alert("[eileen-live] 推送失败, 重试中",
+                       f"{td} {label}: {type(exc).__name__}: {str(exc)[:200]}")
+            logger.warning("[eileen-live] %s %s push retry: %s", td, label, exc)
 
 
 def _maybe_retry(svc, td: str) -> None:

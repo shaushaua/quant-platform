@@ -149,6 +149,21 @@ def build_schedules_from_env(factor_info: Optional[Dict] = None) -> List[Computa
         compute_interval:           strategy-defined interval (takes precedence over env)
     """
     enabled = [s.strip() for s in os.environ.get("COMPUTE_SCHEDULES", "minute").split(",")]
+    # ── 实盘互锁(2026-12-25): eileen 六档实盘接线(EILEEN_LIVE_PUSH=1)后,
+    # 老链路四条下单调度必须下线 —— 新老两套同时推单 = 同一账户双重调仓,
+    # 是资金事故。引擎侧直接拒载, deployment env 忘了改也不会双推。
+    if os.environ.get("EILEEN_LIVE_PUSH", "").strip().lower() in {"1", "true", "yes", "y", "on"}:
+        from ..inference.product_registry import load_products_from_env
+
+        _old_order = {"open_position", "daily_position", "open_precompute", "auction_fetch"}
+        _old_order |= {f"{s}_{a}" for s in load_products_from_env()
+                       for a in ("open", "position", "signal")}
+        _dropped = sorted(set(enabled) & _old_order)
+        if _dropped:
+            logger.warning(
+                "[schedule] EILEEN_LIVE_PUSH=1: 老链路下单调度拒载 %s —— "
+                "eileen 六档实盘接管(影子层推送)", _dropped)
+        enabled = [s for s in enabled if s not in _old_order]
     # factor_info.compute_interval 优先，env var 次之
     fi = factor_info or {}
     interval = int(fi.get("compute_interval", 0)) or int(os.environ.get("COMPUTE_INTERVAL", "60"))
