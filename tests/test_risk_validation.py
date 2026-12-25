@@ -364,8 +364,8 @@ class UnifiedOrderConversionTest(unittest.TestCase):
             "available_qty": [4400, 100],
             "last_price": [6.91, 8.35],
         })
-        acct = pd.DataFrame([{"total_asset": 1_000_000.0, "available_cash": 500_000.0,
-                              "market_value": 500_000.0}])
+        acct = pd.DataFrame([{"total_asset": 1_000_000.0, "available_cash": 900_000.0,
+                              "market_value": 100_000.0}])
         ctx = PortfolioContext(account_id="t", broker="yinhe",
                                positions=pos, account=acct, meta={})
         targets = pd.DataFrame({"code": ["002446", "600000"], "position": [0.4, 0.4]})

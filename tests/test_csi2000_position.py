@@ -181,13 +181,15 @@ class TestCsi2000Position(unittest.TestCase):
         m_feishu.assert_not_called()
 
     def test_position_budget_short_pushes_all(self, m_px, m_comp, m_load, m_inf, m_feishu):
-        """买额超静态预算 → 不截断全推(52a256a: 交给算法端窗口内均衡),
-        飞书告警一次。截断行为已于 2026-11-06 按需求移除。"""
+        """买额超静态预算 → 资金护栏等比缩量到 (现金+卖回款)×0.95。
+
+        2026-12-25 实盘 51.5万 缺口根治(未资金支持的母单只会饿到收盘撤单),
+        反转 2026-11-06 '不截断全推' 语义; 缩量明细进日志, 预检告警不再触发。"""
         m_px.return_value = {"000001": 10.0, "000002": 20.0}
         m_comp.return_value = pd.DataFrame({"ID_QI": ["000001", "000002"]})
         m_inf.return_value = pd.DataFrame({
             "code": ["000001.XSHE", "000002.XSHE"],
-            "position": [0.50, 0.30],   # 买额 500万 + 300万, 预算仅 400万
+            "position": [0.50, 0.30],   # 买额 500万 + 300万, 预算 400万×0.95
         })
 
         fpath = _factor_file(self.tmp, self.td)
@@ -200,9 +202,12 @@ class TestCsi2000Position(unittest.TestCase):
         self.assertEqual(len(broker.pushed), 1)
         orders = broker.pushed[0]
         buys = orders[orders["side"] == "buy"]
-        # 两笔买单全推, 一笔不截
+        # 两笔买单都在, 但总买额等比缩进预算
         self.assertEqual(len(buys), 2)
-        m_feishu.assert_called_once()   # 预检超额告警(不截断)
+        total_buy = float((buys["volume"] * buys["price"]).sum())
+        self.assertLessEqual(total_buy, 4_000_000 * 0.95 + 1e-6)
+        self.assertGreater(total_buy, 0)
+        m_feishu.assert_not_called()    # 预检超额不再发生(护栏上游已截)
 
     def test_position_aborts_when_factor_missing(self, m_px, m_comp, m_load, m_inf, m_feishu):
         missing = self.tmp / f"{self.td}_145000.csv"

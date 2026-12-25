@@ -770,6 +770,71 @@ def positions_to_orders(
     if df.empty:
         return pd.DataFrame()
 
+    # ── 资金护栏(2026-12-25 实盘 51.5万 缺口根治)──────────────────────
+    # 买单总额 ≤ (可用资金 + 卖出回款) × ratio。卖出回款用"过滤之后"的金额:
+    # 上面的卖腿已被 T+1 可用量截断(clip→drop), 按截断后的卖单算钱,
+    # 买/卖金额对应起来; 超出资金的部分等比缩量(手数向下取整, 缩到 0 的腿
+    # 剔除), 被砍明细进 diagnostics["guard_trimmed_buys"] —— 不再静默饿死。
+    # 缺资金列/非 delta 模式(SIM 绝对建仓)不启用; OPEN_POSITION_FUND_GUARD=0 可关。
+    guard_on = os.environ.get("OPEN_POSITION_FUND_GUARD", "1").strip().lower() \
+        not in {"0", "false", "no", "off"}
+    guard_ratio = 0.0
+    try:
+        guard_ratio = float(os.environ.get("OPEN_POSITION_FUND_GUARD_RATIO", "0.95"))
+    except ValueError:
+        guard_ratio = 0.95
+    cash_available = 0.0
+    if guard_on and use_delta and portfolio_context is not None:
+        acct = getattr(portfolio_context, "account", None)
+        if acct is not None and not acct.empty and "available_cash" in acct.columns:
+            v = pd.to_numeric(acct["available_cash"].iloc[0], errors="coerce")
+            if math.isfinite(v) and v > 0:
+                cash_available = float(v)
+    if guard_on and use_delta and cash_available > 0:
+        sell_mask_g = df["side"] == "sell"
+        buy_mask_g = df["side"] == "buy"
+        sell_val = float((df.loc[sell_mask_g, "volume"] * df.loc[sell_mask_g, "_price"]).sum())
+        buy_val = float((df.loc[buy_mask_g, "volume"] * df.loc[buy_mask_g, "_price"]).sum())
+        budget = max(0.0, (cash_available + sell_val) * guard_ratio)
+        if diagnostics is not None:
+            diagnostics["guard_cash"] = round(cash_available, 2)
+            diagnostics["guard_sell_value"] = round(sell_val, 2)
+            diagnostics["guard_budget"] = round(budget, 2)
+            diagnostics["guard_buy_before"] = round(buy_val, 2)
+        if buy_val > budget + 0.5:
+            scale = budget / buy_val
+            kcb_buy = df["_code6"].str.startswith(("688", "689")) & buy_mask_g
+            orig_vol = df["volume"].astype(float)
+            new_vol = orig_vol * scale
+            # 主板手数向下取整; 科创板买整数股(缩量后 <200 无法委托, 置 0 剔除)
+            df.loc[buy_mask_g & ~kcb_buy, "volume"] = (
+                new_vol[buy_mask_g & ~kcb_buy] // 100 * 100)
+            df.loc[kcb_buy, "volume"] = new_vol[kcb_buy].where(
+                new_vol[kcb_buy] >= 200, 0.0)
+            trimmed_mask = buy_mask_g & (new_vol < orig_vol - 0.5)
+            trimmed_codes = sorted(set(df.loc[trimmed_mask, "_code6"]))
+            buy_after_val = float((df.loc[buy_mask_g, "volume"] * df.loc[buy_mask_g, "_price"]).sum())
+            trimmed_val = buy_val - buy_after_val
+            dropped_zero = buy_mask_g & (df["volume"] <= 0)
+            if dropped_zero.any():
+                logger.info(
+                    "positions_to_orders: 资金护栏剔除 %d 笔不足一手买单: %s",
+                    int(dropped_zero.sum()),
+                    ",".join(sorted(set(df.loc[dropped_zero, "_code6"]))[:10]))
+                df = df[~dropped_zero]
+            logger.warning(
+                "positions_to_orders: 资金护栏生效 买%.0f→%.0f (现金%.0f+卖回款%.0f)×%.2f"
+                " 缩量%d笔 剔除%d笔 %.0f元: %s",
+                buy_val, buy_after_val, cash_available, sell_val,
+                guard_ratio, len(trimmed_codes), int(dropped_zero.sum()),
+                trimmed_val, ",".join(trimmed_codes[:10]))
+            if diagnostics is not None:
+                diagnostics["guard_trimmed_buys"] = trimmed_codes
+                diagnostics["guard_trim_value"] = round(trimmed_val, 2)
+                diagnostics["guard_buy_after"] = round(buy_after_val, 2)
+    if df.empty:
+        return pd.DataFrame()
+
     out = pd.DataFrame({
         "code": df["_code6"].astype(str),
         "side": df["side"],

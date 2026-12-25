@@ -29,8 +29,8 @@ def test_positions_to_orders_rebalance_keeps_full_target_buy_size():
     ctx = PortfolioContext(
         account=pd.DataFrame([{
             "total_asset": 100_000.0,
-            "available_cash": 100.0,
-            "market_value": 98_900.0,
+            "available_cash": 10_000.0,
+            "market_value": 90_000.0,
         }]),
         positions=pd.DataFrame([{
             "code": "600000.SH",
@@ -378,3 +378,85 @@ def test_positions_to_orders_keeps_held_buy_with_unknown_limit_price():
 
     assert len(orders) == 1
     assert orders.iloc[0]["side"] == "buy"
+
+
+# ── 资金护栏(2026-12-25 实盘 51.5万 缺口根治): 买 ≤ (现金+过滤后卖回款)×0.95 ──
+
+
+def _guard_ctx(cash):
+    return PortfolioContext(
+        account=pd.DataFrame([{
+            "total_asset": 100_000.0,
+            "available_cash": cash,
+            "market_value": 100_000.0 - cash,
+        }]),
+        positions=pd.DataFrame([{
+            # 今早买入场景: 持仓 1000 股但 T+1 可用只有 200
+            "code": "600000.SH",
+            "current_volume": 1000,
+            "available_volume": 200,
+            "last_price": 10.0,
+        }]),
+        meta={
+            "latest_prices": {
+                "600000.XSHG": 10.0,
+                "000001.XSHE": 10.0,
+            },
+        },
+    )
+
+
+def test_positions_to_orders_fund_guard_sizes_buys_from_filtered_sells():
+    """清仓卖腿被 T+1 剪到 200 股 → 买单按"过滤后"卖回款+现金封顶(买卖金额对应)。"""
+    diagnostics = {}
+    orders = positions_to_orders(
+        pd.DataFrame([
+            {"code": "600000", "position": 0.0},    # 想清仓 1000 股, T+1 只能卖 200
+            {"code": "000001", "position": 0.60},   # 想买 60000 元
+        ]),
+        _guard_ctx(cash=100.0),
+        diagnostics=diagnostics,
+    )
+    sell = orders[orders["side"] == "sell"].iloc[0]
+    buy = orders[orders["side"] == "buy"].iloc[0]
+    assert sell["volume"] == 200                       # T+1 过滤后可卖
+    budget = (100.0 + 2000.0) * 0.95                   # 1995
+    assert buy["volume"] * buy["price"] <= budget + 1e-6
+    assert buy["volume"] % 100 == 0
+    assert diagnostics["guard_trimmed_buys"] == ["000001"]
+    assert diagnostics["guard_buy_after"] <= budget + 1e-6
+
+
+def test_positions_to_orders_fund_guard_can_be_disabled():
+    import pytest
+
+    pytest.importorskip("pandas")
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setenv("OPEN_POSITION_FUND_GUARD", "0")
+    try:
+        orders = positions_to_orders(
+            pd.DataFrame([
+                {"code": "600000", "position": 0.0},
+                {"code": "000001", "position": 0.60},
+            ]),
+            _guard_ctx(cash=100.0),
+        )
+        buy = orders[orders["side"] == "buy"].iloc[0]
+        assert buy["volume"] == 6000                   # 关掉护栏恢复旧行为
+    finally:
+        monkeypatch.undo()
+
+
+def test_positions_to_orders_fund_guard_noop_when_funded():
+    """现金充裕时护栏不动单(回归保障: 正常调仓不受影响)。"""
+    orders = positions_to_orders(
+        pd.DataFrame([
+            {"code": "600000", "position": 0.0},
+            {"code": "000001", "position": 0.05},
+        ]),
+        _guard_ctx(cash=50_000.0),                     # 预算 5 万+ >> 买 5000
+    )
+    buy = orders[orders["side"] == "buy"].iloc[0]
+    assert buy["volume"] == 500
+    sell = orders[orders["side"] == "sell"].iloc[0]
+    assert sell["volume"] == 200
