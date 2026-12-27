@@ -1139,7 +1139,7 @@ def _live_push_slot(engine, td: str, label: str, tables: Dict, out_dir: Path) ->
         else:
             px = _fallback_close_prices(td)
         limits = getattr(engine, "_daily_limit_prices", None) or _fallback_limits(td)
-        orders, recon = _live_legs(tb, ctx, _px_series(px), _filter_a_share(limits), frozen)
+        orders, recon = _live_legs(tb, ctx, px, _filter_a_share(limits), frozen)
         if orders.empty:
             lines.append(f"{p}: 本档无腿(目标≈实盘, 现金{recon['cash']:.0f})")
             continue
