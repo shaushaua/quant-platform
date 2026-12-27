@@ -3917,8 +3917,8 @@ class NativeEngine:
             logger.error("[minagg-daily] failed: %s", exc, exc_info=True)
 
     def _run_minagg_live_upload_safe(self) -> None:
-        """实盘 V2 窗口 → OSS 持久化包装(08:52 传 T-1 供 09:15 预热 /
-        15:25 传当天)。失败飞书告警 —— 盘前档失败会危及 09:15 开盘档。"""
+        """实盘 V2 窗口 → OSS 持久化包装(盘中周期执行, 幂等)。失败飞书
+        告警 —— 当天不上传, 次日早档就少一级实盘来源。"""
         from ..inference.eileen_shadow import upload_live_windows_oss
         try:
             n = upload_live_windows_oss(self)
@@ -5146,10 +5146,9 @@ class NativeEngine:
                                 target=self._run_minagg_daily_safe,
                                 daemon=True,
                             )
-                        # minagg_live_upload_am/pm: 实盘 V2 窗口 → OSS 持久化
-                        # (08:52 传 T-1 供 09:15 预热 / 15:25 传当天; 幂等)
-                        elif schedule.name in ("minagg_live_upload_am",
-                                               "minagg_live_upload_pm"):
+                        # minagg_live_upload: 实盘 V2 窗口 → OSS 持久化
+                        # (盘中每 10 分钟幂等上传; pod 缩容后次日从 OSS 读)
+                        elif schedule.name == "minagg_live_upload":
                             t = threading.Thread(
                                 target=self._run_minagg_live_upload_safe,
                                 daemon=True,

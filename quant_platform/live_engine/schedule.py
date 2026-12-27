@@ -279,32 +279,17 @@ def build_schedules_from_env(factor_info: Optional[Dict] = None) -> List[Computa
             is_daily_result=False,
         ))
 
-    if "minagg_live_upload_am" in enabled:
-        # 实盘 V2 窗口持久化·盘前档(缺省 08:52): 把数据盘 live_windows 里 T-1
-        # (及更早未传的)窗口上传 OSS eileen_min_agg_live/ —— 次日早档预热
-        # "实盘优先" 的第②级来源; pod 缩容/节点轮换后仍可读。幂等(已传跳过)。
-        t = _parse_trigger_time(
-            os.environ.get("MINAGG_LIVE_UPLOAD_AM_TIME", "08:52"),
-            (8, 52), "MINAGG_LIVE_UPLOAD_AM_TIME")
+    if "minagg_live_upload" in enabled:
+        # 实盘 V2 窗口持久化: 盘中周期性把已发布窗口幂等上传 OSS
+        # eileen_min_agg_live/(缺省每 10 分钟) —— pod 随时可能缩容、数据盘
+        # 不留跨日状态, 次日早档预热(实盘优先第②级)直接读 OSS。已传跳过,
+        # 纯上传无计算无锁; 会话首传≈09:40, 末传≈15:30 覆盖收盘窗口。
+        interval_up = int(os.environ.get("MINAGG_LIVE_UPLOAD_INTERVAL", "600"))
         schedules.append(ComputationSchedule(
-            name="minagg_live_upload_am",
-            schedule_type="time_trigger",
-            trigger_times=[t],
-            run_inference=False,
-            is_daily_result=False,
-        ))
-
-    if "minagg_live_upload_pm" in enabled:
-        # 实盘 V2 窗口持久化·收盘档(缺省 15:25, 老 daily 15:10 后): 当天窗口
-        # 传 OSS —— 下一交易日早档的 T-1 实盘因子来源(引擎自产自供, 不依赖
-        # 交易员离线批)。纯上传已发布窗口, 无计算无锁。
-        t = _parse_trigger_time(
-            os.environ.get("MINAGG_LIVE_UPLOAD_PM_TIME", "15:25"),
-            (15, 25), "MINAGG_LIVE_UPLOAD_PM_TIME")
-        schedules.append(ComputationSchedule(
-            name="minagg_live_upload_pm",
-            schedule_type="time_trigger",
-            trigger_times=[t],
+            name="minagg_live_upload",
+            schedule_type="interval",
+            interval_seconds=interval_up,
+            active_sessions=[((9, 40), (11, 35)), ((12, 55), (15, 30))],
             run_inference=False,
             is_daily_result=False,
         ))

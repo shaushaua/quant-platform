@@ -427,10 +427,16 @@ def test_upload_live_windows_without_oss_creds(tmp_path, monkeypatch):
 
 
 def test_schedule_minagg_live_upload_registered(monkeypatch):
+    """盘中周期上传调度: 会话窗内 interval 触发(pod 缩容安全, 不靠数据盘跨日)。"""
     from quant_platform.live_engine import schedule as sch
 
     monkeypatch.setenv(
-        "COMPUTE_SCHEDULES",
-        "minute,eileen_shadow,minagg_live_upload_am,minagg_live_upload_pm")
-    names = {s.name for s in sch.build_schedules_from_env()}
-    assert {"minagg_live_upload_am", "minagg_live_upload_pm"} <= names
+        "COMPUTE_SCHEDULES", "minute,eileen_shadow,minagg_live_upload")
+    schedules = [s for s in sch.build_schedules_from_env()
+                 if s.name == "minagg_live_upload"]
+    assert len(schedules) == 1
+    sched = schedules[0]
+    assert sched.schedule_type == "interval"
+    assert sched.interval_seconds == 600
+    # 会话窗覆盖开盘后首窗(9:40)与收盘窗(≤15:30), 夜间/中午不空转
+    assert sched.active_sessions == [((9, 40), (11, 35)), ((12, 55), (15, 30))]
