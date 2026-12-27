@@ -1,0 +1,136 @@
+# ⚠⚠⚠ 手动补推预案·早盘(老链路开盘调仓, 发射即真实下单) ⚠⚠⚠
+# 仅在用户明确指令时 kubectl apply —— 本文件平时绝不 apply。
+#
+# 用途: 新链路(eileen 六档)开盘推单失败/异常时, 手动触发老链路推理+推单。
+# 行为: 启动即计算 open_precompute targets + 竞价过滤 + open_position 推理
+#       → positions_to_orders → 真实推网关(全指 ATX + 中证2000 银河两产品)。
+# 时点: OPEN_POSITION_TRIGGER_DEADLINE=11:30 → 09:30-11:30 之间任意时刻发射都会立即执行。
+# 限价说明: 独立 pod 无实时行情, 涨停预过滤降级(照推), 定价用券商 last_price。
+#           更稳妥的替代: 在运行中的生产 pod 内 exec 执行(有行情/MySQL)。
+# 回收: 跑完即 Completed, kubectl delete pod legacy-open-push-manual 清理。
+apiVersion: v1
+kind: Pod
+metadata:
+  name: legacy-open-push-manual
+  namespace: quant
+  labels:
+    app: legacy-open-push-manual
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    quant.lianghua.io/dev: "true"
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: dev
+      effect: NoSchedule
+  containers:
+    - name: runner
+      image: 172.24.99.176:5000/quant-platform/combined-engine:latest
+      imagePullPolicy: Always
+      workingDir: /app
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          python -u -m quant_platform.live_engine.native_engine 2>&1 | tee /tmp/push.log
+          echo "exited rc=$?"
+      resources:
+        limits:
+          cpu: "10"
+          memory: 18Gi
+        requests:
+          cpu: "1"
+          memory: 4Gi
+      env:
+        - name: TZ
+          value: Asia/Shanghai
+        - name: COMPUTE_SCHEDULES
+          value: "open_precompute,auction_fetch,open_position,csi2000_open"
+        - name: MINAGG_STREAM_ENABLED
+          value: "0"
+        - name: OPEN_POSITION_TRIGGER_TIME
+          value: "09:30"
+        - name: OPEN_POSITION_TRIGGER_DEADLINE
+          value: "11:30"
+        - name: AUCTION_FETCH_TRIGGER_TIME
+          value: "09:26"
+        - name: CSI2000_OPEN_TRIGGER_TIME
+          value: "09:30"
+        - name: CSI2000_OPEN_DEADLINE
+          value: "11:30"
+        - name: CSI2000_BROKER
+          value: yinhe
+        - name: CSI2000_GATEWAY_URL
+          value: http://172.24.99.176:8080/yinhe
+        - name: CSI2000_ACCOUNT_ID
+          value: "201500101750"
+        - name: FACTOR_OUTPUT_PATH
+          value: /tmp/push-factors
+        - name: NATIVE_SHM_DIR
+          value: /tmp/empty_shm
+        - name: FACTOR_MODULE
+          value: quant_platform.strategies.protected_eillen_intraday_strategy
+        - name: DAILY_FACTOR_MODULE
+          value: quant_platform.strategies.protected_eillen_strategy_v2
+        - name: DAILY_USE_MULTI_CODE
+          value: "true"
+        - name: END_TIMES
+          value: "150000"
+        - name: IDX_CONS_CODES
+          value: "000300,000905,000852,000985,932000"
+        - name: INFERENCE_MODULE
+          value: quant_platform.inference.tree_model_orders
+        - name: TRADING_UNIVERSE_MODULE
+          value: quant_platform.inference.trading_universe
+        - name: TRADING_UNIVERSE_EXCLUDE_CODES
+          value: "603221"
+        - name: TREE_MODEL_STRATEGY_NAME
+          value: tree_model
+        - name: TREE_MODEL_OSS_CACHE_DIR
+          value: /tmp/tree_model_cache
+        - name: PORTFOLIO_CONTEXT_MODULE
+          value: quant_platform.broker.order_context
+        - name: OPTIMIZER_MAX_TURNOVER
+          value: "0.35"
+        - name: OPTIMIZER_INDUSTRY_EXPOSURE_TOL
+          value: "0.05"
+        - name: OPTIMIZER_INDUSTRY_EXPOSURE_TOL_FALLBACKS
+          value: "0.08,0.10,0.15,0.20,0.30"
+        - name: FACTOR_WORKERS
+          value: "8"
+        - name: USE_PERSISTENT_POOL
+          value: "true"
+        - name: ENGINE_MODE
+          value: native
+        - name: BROKER_TYPE
+          value: atx
+        - name: ORDER_GATEWAY_URL
+          value: http://172.24.99.176:8080
+        - name: ORDER_GATEWAY_TIMEOUT
+          value: "10"
+        - name: ORDER_POSITION_MAX_STALE_SECONDS
+          value: "15"
+        - name: ORDER_DEFAULT_STRATEGY
+          value: quant_platform
+        - name: OSS_ENDPOINT
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_ENDPOINT}}
+        - name: OSS_ACCESS_KEY_ID
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_ACCESS_KEY_ID}}
+        - name: OSS_ACCESS_KEY_SECRET
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_ACCESS_KEY_SECRET}}
+        - name: OSS_DATA_BUCKET
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_DATA_BUCKET}}
+        - name: MYSQL_HOST
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_HOST}}
+        - name: MYSQL_PORT
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_PORT}}
+        - name: MYSQL_USER
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_USER}}
+        - name: MYSQL_PASSWORD
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_PASSWORD}}
+        - name: MYSQL_DATABASE
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_DATABASE}}
+        - name: ORDER_GATEWAY_TOKEN
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: ORDER_GATEWAY_TOKEN}}
+        - name: BROKER_ACCOUNT_ID
+          value: "501000119118"
