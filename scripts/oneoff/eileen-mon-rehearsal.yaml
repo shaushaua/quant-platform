@@ -1,0 +1,171 @@
+# eileen 六档实盘 · 周一开盘调仓完整流程预演(测试节点, 零真实推单)
+#
+# phase-1 真引擎(周一 env): 启动 + 互锁 + eileen 会话预热(OSS 拉 T-1 全套)
+#          → 093000 档真推理出目标(全 T-1 数据, 输入与周一 09:15 完全一致)
+# phase-2 驱动进程: 读引擎算出的目标表 → 代理网关取真实持仓 → 出腿/T+1/闸/
+#          资金护栏 → 推假网关(POST 只记账)。
+#
+# 周日特有脚手架(生产无此两行): sed 放宽 eileen tick 的时段窗(周日 19 点
+# 不在 8:55-11:45/13:00-15:05 内), DELAY_093000 由 apply 时按当前时刻计算。
+# 脚手架行在新镜像/真实周一不需要。
+apiVersion: v1
+kind: Pod
+metadata:
+  name: eileen-mon-rehearsal
+  namespace: quant
+  labels:
+    app: eileen-mon-rehearsal
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    quant.lianghua.io/dev: "true"
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: dev
+      effect: NoSchedule
+  containers:
+    - name: runner
+      image: 172.24.99.176:5000/quant-platform/combined-engine:latest
+      imagePullPolicy: Always
+      workingDir: /app
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          # ── 镜像自检: px 修复 + V2 三级源 + 周期上传调度 ──
+          grep -c "eileen_min_agg_live" /app/quant_platform/inference/eileen_shadow.py
+          grep -c "minagg_live_upload" /app/quant_platform/live_engine/schedule.py
+          # ── 周日脚手架: 放宽 eileen tick 时段窗 ──
+          sed -i 's/active_sessions=\[((8, 55), (11, 45)), ((13, 0), (15, 5))]/active_sessions=[((0, 0), (23, 59))]/' \
+            /app/quant_platform/live_engine/schedule.py
+          grep -n "active_sessions=\[((0, 0)" /app/quant_platform/live_engine/schedule.py
+          python -u /rehearsal/proxy.py > /tmp/proxy.log 2>&1 &
+          sleep 1
+          python -u -m quant_platform.live_engine.native_engine > /tmp/engine.log 2>&1 &
+          ENG=$!
+          for i in $(seq 1 210); do
+            d=$(ls -d /tmp/eileen-work/products/*_093000 2>/dev/null | head -1)
+            if [ -n "$d" ] && [ -f "$d/shadow_summary.json" ]; then
+              echo "PRODUCTS READY: $d"; break
+            fi
+            sleep 10
+          done
+          tail -25 /tmp/engine.log
+          python -u /rehearsal/driver.py 2>&1 | tee /tmp/driver.log
+          kill $ENG 2>/dev/null
+          echo "mon-rehearsal done"
+      resources:
+        limits:
+          cpu: "10"
+          memory: 18Gi
+        requests:
+          cpu: "1"
+          memory: 4Gi
+      env:
+        - name: TZ
+          value: Pacific/Kiritimati   # UTC+14: 让 date.today()=周一20261228, 演练真实周一
+        - name: COMPUTE_SCHEDULES
+          value: "minute,minute_daily,eileen_shadow"
+        - name: MINUTE_RUN_INFERENCE
+          value: "false"
+        - name: MINAGG_STREAM_ENABLED
+          value: "0"
+        - name: FACTOR_OUTPUT_PATH
+          value: /tmp/rehearsal-factors
+        - name: NATIVE_SHM_DIR
+          value: /tmp/empty_shm
+        - name: FACTOR_MODULE
+          value: quant_platform.strategies.protected_eillen_intraday_strategy
+        - name: DAILY_FACTOR_MODULE
+          value: quant_platform.strategies.protected_eillen_strategy_v2
+        - name: DAILY_USE_MULTI_CODE
+          value: "true"
+        - name: END_TIMES
+          value: "150000"
+        - name: IDX_CONS_CODES
+          value: "000300,000905,000852,000985,932000"
+        - name: INFERENCE_MODULE
+          value: quant_platform.inference.tree_model_orders
+        - name: TRADING_UNIVERSE_MODULE
+          value: quant_platform.inference.trading_universe
+        - name: TRADING_UNIVERSE_EXCLUDE_CODES
+          value: "603221"
+        - name: TREE_MODEL_STRATEGY_NAME
+          value: tree_model
+        - name: TREE_MODEL_OSS_CACHE_DIR
+          value: /tmp/tree_model_cache
+        - name: PORTFOLIO_CONTEXT_MODULE
+          value: quant_platform.broker.order_context
+        - name: OPTIMIZER_MAX_TURNOVER
+          value: "0.35"
+        - name: OPTIMIZER_INDUSTRY_EXPOSURE_TOL
+          value: "0.05"
+        - name: OPTIMIZER_INDUSTRY_EXPOSURE_TOL_FALLBACKS
+          value: "0.08,0.10,0.15,0.20,0.30"
+        - name: FACTOR_WORKERS
+          value: "8"
+        - name: USE_PERSISTENT_POOL
+          value: "true"
+        - name: ENGINE_MODE
+          value: native
+        - name: BROKER_TYPE
+          value: atx
+        - name: ORDER_GATEWAY_TIMEOUT
+          value: "10"
+        - name: ORDER_POSITION_MAX_STALE_SECONDS
+          value: "15"
+        - name: ORDER_DEFAULT_STRATEGY
+          value: quant_platform
+        - name: EILEEN_SHADOW_ENABLED
+          value: "1"
+        - name: EILEEN_SHADOW_CLOCKS
+          value: "093000"
+        - name: EILEEN_SHADOW_DELAY_093000
+          value: "__DELAY__"
+        - name: EILEEN_SHADOW_REAL_HOLDINGS
+          value: "1"
+        - name: EILEEN_SHADOW_AUCTION_REVISE
+          value: "0"
+        - name: EILEEN_SHADOW_DRY_RUN
+          value: "1"
+        - name: EILEEN_LIVE_PUSH
+          value: "0"
+        - name: EILEEN_SHADOW_WORK_DIR
+          value: /tmp/eileen-work
+        - name: ORDER_GATEWAY_URL
+          value: http://127.0.0.1:18080
+        - name: CSI2000_GATEWAY_URL
+          value: http://127.0.0.1:18080/yinhe
+        - name: CSI2000_ACCOUNT_ID
+          value: "201500101750"
+        - name: BROKER_ACCOUNT_ID
+          value: "501000119118"
+        - name: OSS_ENDPOINT
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_ENDPOINT}}
+        - name: OSS_ACCESS_KEY_ID
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_ACCESS_KEY_ID}}
+        - name: OSS_ACCESS_KEY_SECRET
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_ACCESS_KEY_SECRET}}
+        - name: OSS_RESULT_BUCKET
+          value: stock-mdl-data-result
+        - name: OSS_DATA_BUCKET
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_DATA_BUCKET}}
+        - name: MYSQL_HOST
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_HOST}}
+        - name: MYSQL_PORT
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_PORT}}
+        - name: MYSQL_USER
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_USER}}
+        - name: MYSQL_PASSWORD
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_PASSWORD}}
+        - name: MYSQL_DATABASE
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_DATABASE}}
+        - name: ORDER_GATEWAY_TOKEN
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: ORDER_GATEWAY_TOKEN}}
+      volumeMounts:
+        - name: rehearsal
+          mountPath: /rehearsal
+  volumes:
+    - name: rehearsal
+      configMap:
+        name: eileen-mon-rehearsal
