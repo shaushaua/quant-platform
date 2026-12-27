@@ -296,3 +296,141 @@ def test_live_guard_can_be_disabled(monkeypatch):
     orders, recon = _live_legs(_mk_tb([("688001", 350)]), ctx, PX, LIMITS, set())
     assert orders[orders.side == "buy"].volume.iloc[0] == 350   # 关护栏不缩量
     assert recon["guard_trimmed"] == []
+
+
+# ── V2 三级源(实盘优先/历史兜底)+ 窗口 OSS 持久化 ─────────────────────
+
+
+def _mk_base(batch_by_day):
+    """伪 PlatformOSS: factors('v2') 走 eileen_min_agg_batch2 语义。"""
+    from types import SimpleNamespace
+
+    calls = []
+
+    def factors(day, kind, fcols=None):
+        calls.append((day, kind))
+        df = batch_by_day.get(day)
+        if df is None:
+            raise ValueError(f"missing or duplicate files eileen_min_agg_batch2/{day[:4]}/{day[4:6]}/{day}/")
+        yield df
+
+    api = SimpleNamespace(OSS_RESULT_BUCKET="b", iter_oss_keys=lambda *a, **k: [])
+    return SimpleNamespace(factors=factors, api=api, table=lambda *a, **k: (_ for _ in ()).throw(AssertionError("table 不应被调用"))), calls
+
+
+def _v2_frame(day, times, rows=3, code=600000):
+    import numpy as np
+    ts = pd.to_datetime([f"{day} {t}:00" for t in times]).tz_localize("Asia/Shanghai")
+    return pd.DataFrame({
+        "ID_QI": [str(code)] * len(ts), "TS": ts, "exchange": ["SH"] * len(ts),
+        "f_x": [1.0, np.nan, 3.0][:len(ts)],
+    })
+
+
+def test_v2_local_windows_first(tmp_path, monkeypatch):
+    from quant_platform.inference import eileen_shadow as es
+
+    day = "20261225"
+    d = tmp_path / day / "v2"
+    d.mkdir(parents=True)
+    _v2_frame(day, ["14:59", "15:00"]).to_parquet(d / "143000_150000.parquet")
+    base, calls = _mk_base({})
+
+    ad = es._V1Adapter(base, windows_root=str(tmp_path))
+    frames = list(ad.factors(day, "v2"))
+    assert len(frames) == 1 and len(frames[0]) == 2
+    assert calls == []                      # 未回落历史批
+
+
+def test_v2_falls_back_to_history_when_no_local(tmp_path):
+    from quant_platform.inference import eileen_shadow as es
+
+    day = "20261225"
+    batch = _v2_frame(day, ["14:59", "15:00"])
+    base, calls = _mk_base({day: batch})
+    ad = es._V1Adapter(base, windows_root=str(tmp_path))   # 空目录
+    frames = list(ad.factors(day, "v2"))
+    assert len(frames) == 1 and frames[0] is batch
+    assert calls == [(day, "v2")]
+
+
+def test_v2_falls_back_when_local_missing_1500(tmp_path):
+    """实盘窗口缺 15:00 收盘行 → 不满足契约, 自动降级历史批。"""
+    from quant_platform.inference import eileen_shadow as es
+
+    day = "20261225"
+    d = tmp_path / day / "v2"
+    d.mkdir(parents=True)
+    _v2_frame(day, ["14:58", "14:59"]).to_parquet(d / "143000_145900.parquet")
+    batch = _v2_frame(day, ["14:59", "15:00"])
+    base, calls = _mk_base({day: batch})
+    ad = es._V1Adapter(base, windows_root=str(tmp_path))
+    frames = list(ad.factors(day, "v2"))
+    assert frames[0] is batch
+    assert calls == [(day, "v2")]
+
+
+def test_v2_history_missing_propagates(tmp_path):
+    """三级全空 → 历史批的异常照常抛出(预热失败可见, 不静默)。"""
+    from quant_platform.inference import eileen_shadow as es
+
+    day = "20261225"
+    base, _calls = _mk_base({})
+    ad = es._V1Adapter(base, windows_root=str(tmp_path))
+    with pytest.raises(ValueError, match="missing or duplicate"):
+        list(ad.factors(day, "v2"))
+
+
+def test_upload_live_windows_idempotent(tmp_path, monkeypatch):
+    from quant_platform.inference import eileen_shadow as es
+
+    day = "20261225"
+    d = tmp_path / "win" / day / "v2"
+    d.mkdir(parents=True)
+    _v2_frame(day, ["09:31", "09:32"]).to_parquet(d / "093000_100000.parquet")
+
+    class FakeBucket:
+        def __init__(self):
+            self.put = []
+            self.have = set()
+
+        def object_exists(self, key):
+            return key in self.have
+
+        def put_object(self, key, payload):
+            self.put.append(key)
+            self.have.add(key)
+
+    fb = FakeBucket()
+    eng = SimpleNamespace(output_path=str(tmp_path / "factors"))
+    monkeypatch.setenv("EILEEN_LIVE_WINDOWS", str(tmp_path / "win"))
+    n1 = es.upload_live_windows_oss(eng, bucket=fb)
+    n2 = es.upload_live_windows_oss(eng, bucket=fb)      # 第二遍幂等
+    assert n1 == 1 and n2 == 0
+    key = f"eileen_min_agg_live/{day[:4]}/{day[:6]}/{day}/093000_100000.parquet"
+    assert fb.put == [key]
+
+
+def test_upload_live_windows_without_oss_creds(tmp_path, monkeypatch):
+    """凭据不全 → 安全跳过(测试 pod 场景), 不抛异常。"""
+    from quant_platform.inference import eileen_shadow as es
+
+    for k in ("OSS_ENDPOINT", "OSS_ACCESS_KEY_ID", "OSS_ACCESS_KEY_SECRET"):
+        monkeypatch.delenv(k, raising=False)
+    day = "20261225"
+    d = tmp_path / "win" / day / "v2"
+    d.mkdir(parents=True)
+    _v2_frame(day, ["09:31"]).to_parquet(d / "093000_100000.parquet")
+    eng = SimpleNamespace(output_path=str(tmp_path / "factors"))
+    monkeypatch.setenv("EILEEN_LIVE_WINDOWS", str(tmp_path / "win"))
+    assert es.upload_live_windows_oss(eng) == 0
+
+
+def test_schedule_minagg_live_upload_registered(monkeypatch):
+    from quant_platform.live_engine import schedule as sch
+
+    monkeypatch.setenv(
+        "COMPUTE_SCHEDULES",
+        "minute,eileen_shadow,minagg_live_upload_am,minagg_live_upload_pm")
+    names = {s.name for s in sch.build_schedules_from_env()}
+    assert {"minagg_live_upload_am", "minagg_live_upload_pm"} <= names

@@ -3916,6 +3916,22 @@ class NativeEngine:
         except Exception as exc:
             logger.error("[minagg-daily] failed: %s", exc, exc_info=True)
 
+    def _run_minagg_live_upload_safe(self) -> None:
+        """实盘 V2 窗口 → OSS 持久化包装(08:52 传 T-1 供 09:15 预热 /
+        15:25 传当天)。失败飞书告警 —— 盘前档失败会危及 09:15 开盘档。"""
+        from ..inference.eileen_shadow import upload_live_windows_oss
+        try:
+            n = upload_live_windows_oss(self)
+            logger.info("[minagg-live-upload] done: %d files", n)
+        except Exception as exc:
+            logger.error("[minagg-live-upload] failed: %s", exc, exc_info=True)
+            try:
+                from ..utils.notify import feishu_alert
+                feishu_alert("[minagg-live-upload] 窗口上传失败",
+                             f"{self.trading_day}: {type(exc).__name__}: {str(exc)[:200]}")
+            except Exception:
+                logger.warning("[minagg-live-upload] 飞书告警失败", exc_info=True)
+
     def _run_eileen_shadow_tick_safe(self) -> None:
         """eileen 双产品影子推理 tick 包装(六档出仓位不推单,
         EILEEN_SHADOW_ENABLED 未开启时零影响)。"""
@@ -5128,6 +5144,14 @@ class NativeEngine:
                         elif schedule.name == "minagg_daily":
                             t = threading.Thread(
                                 target=self._run_minagg_daily_safe,
+                                daemon=True,
+                            )
+                        # minagg_live_upload_am/pm: 实盘 V2 窗口 → OSS 持久化
+                        # (08:52 传 T-1 供 09:15 预热 / 15:25 传当天; 幂等)
+                        elif schedule.name in ("minagg_live_upload_am",
+                                               "minagg_live_upload_pm"):
+                            t = threading.Thread(
+                                target=self._run_minagg_live_upload_safe,
                                 daemon=True,
                             )
                         # eileen_shadow: 双产品影子推理(只出仓位不推单)

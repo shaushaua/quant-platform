@@ -613,15 +613,28 @@ def _work_dir(engine) -> Path:
 
 
 class _V1Adapter:
-    """V1 历史源适配: 我们发布的 live-factors/{y}/{ym}/{d}/daily-feature/daily.parquet
+    """V1/V2 历史源适配。
+    v1: 我们发布的 live-factors/{y}/{ym}/{d}/daily-feature/daily.parquet
     (股票列 code + F_*_150000 后缀宽表, 无 datetime 列) → 包 PlatformOSS.factors
     期望的分片形态。
     包默认前缀 protected-eillen-intraday-strategy 在我们 OSS 不存在(2026-12-17
-    会话首验踩中 "missing or duplicate files"); v2 前缀 eileen_min_agg_batch2
-    与交易员离线批一致无需适配。daily/composition 直接透传。"""
+    会话首验踩中 "missing or duplicate files")。daily/composition 直接透传。
 
-    def __init__(self, base):
+    v2 三级源, 实盘优先、历史兜底(2026-12-27 周一开盘档预热失败根治):
+      ① 本地实盘窗口   {live_windows}/{day}/v2/*.parquet —— minagg_stream 当天
+         自产(数据盘存活时最快, 且零外部依赖)
+      ② OSS 实盘前缀   eileen_min_agg_live/{y}/{ym}/{d}/{day}_*.parquet —— 引擎
+         minagg_live_upload 调度自传(08:52 传 T-1 / 15:25 传当天), pod 缩容后
+         仍可读(跨节点/跨日持久层)
+      ③ OSS 历史批     eileen_min_agg_batch2/ —— 交易员离线批(18:4x 落地)
+      每级校验"非空且含 15:00 收盘行"(包契约, eileen_session.prior_frames 硬检),
+      不满足自动降级; 三级全空抛错(含各级探测结果, 不再只报批前缀)。"""
+
+    LIVE_V2_PREFIX = "eileen_min_agg_live"
+
+    def __init__(self, base, windows_root=None):
         self.base = base
+        self.win = Path(windows_root) if windows_root else None
 
     def daily(self, day, latest):
         return self.base.daily(day, latest)
@@ -629,7 +642,71 @@ class _V1Adapter:
     def composition(self, day):
         return self.base.composition(day)
 
+    # ── v2 校验/装载 ────────────────────────────────────────────────
+    @staticmethod
+    def _v2_ok(v2, day) -> bool:
+        """包契约: 非空、有 ID_QI/TS、含 15:00 收盘行(时区无关比较)。"""
+        if v2 is None or v2.empty or "TS" not in v2.columns or "ID_QI" not in v2.columns:
+            return False
+        ts = pd.to_datetime(v2["TS"])
+        if ts.dt.tz is not None:
+            ts = ts.dt.tz_convert("Asia/Shanghai").dt.tz_localize(None)
+        close = pd.to_datetime(f"{day} 15:00:00")
+        return bool(ts.eq(close).any())
+
+    def _local_v2(self, day):
+        d = self.win / str(day) / "v2"
+        files = sorted(d.glob("*.parquet")) if d.is_dir() else []
+        if not files:
+            return None
+        v2 = pd.concat((pd.read_parquet(f) for f in files), ignore_index=True)
+        return v2.drop_duplicates(subset=["ID_QI", "TS"], keep="last")
+
+    def _oss_live_v2(self, day):
+        api = self.base.api
+        bucket = api.OSS_RESULT_BUCKET
+        prefix = f"{self.LIVE_V2_PREFIX}/{day[:4]}/{day[:6]}/{day}/"
+        keys = sorted(k for k in api.iter_oss_keys(bucket, prefix, use_cache=False)
+                      if k.startswith(prefix + day + "_") and k.endswith(".parquet"))
+        if not keys:
+            return None
+        v2 = pd.concat((self.base.table(bucket, k, None) for k in keys),
+                       ignore_index=True)
+        return v2.drop_duplicates(subset=["ID_QI", "TS"], keep="last")
+
+    def _resolve_v2(self, day):
+        """返回 (来源标签, V2 帧); 实盘两级都不可用则交给历史批(③)。"""
+        tried = []
+        if self.win is not None:
+            tried.append(f"local_windows={self.win}/{day}/v2")
+            try:
+                v2 = self._local_v2(day)
+                if self._v2_ok(v2, day):
+                    logger.info("[eileen-shadow] %s v2 ← 本地实盘窗口(%d 行)", day, len(v2))
+                    return "local_windows", v2
+                tried.append("local=空或缺15:00行")
+            except Exception as exc:
+                tried.append(f"local=读取失败({type(exc).__name__})")
+        tried.append(f"live_oss={self.LIVE_V2_PREFIX}")
+        try:
+            v2 = self._oss_live_v2(day)
+            if self._v2_ok(v2, day):
+                logger.info("[eileen-shadow] %s v2 ← OSS 实盘前缀(%d 行)", day, len(v2))
+                return "live_oss", v2
+            tried.append("live_oss=空或缺15:00行")
+        except Exception as exc:
+            tried.append(f"live_oss=读取失败({type(exc).__name__})")
+        logger.warning("[eileen-shadow] %s v2 实盘两级不可用(%s), 回落历史批", day, "; ".join(tried))
+        return "history", None
+
     def factors(self, day, kind, fcols=None):
+        if kind == "v2":
+            where, v2 = self._resolve_v2(day)
+            if where != "history":
+                yield v2
+                return
+            yield from self.base.factors(day, kind)
+            return
         if kind != "v1":
             yield from self.base.factors(day, kind)
             return
@@ -682,13 +759,60 @@ def _ensure_service(engine):
     from ..inference.examples.eileen_session import DailyEileen, PlatformOSS, PublishedWindows
 
     svc = DailyEileen(output_dir=str(work / "products"), calendar_for=_calendar_for,
-                      owned_window_root=live_root, source=_V1Adapter(PlatformOSS()))
+                      owned_window_root=live_root,
+                      source=_V1Adapter(PlatformOSS(), windows_root=live_root))
     svc.start()
     _STATE["service"] = svc
     _STATE["windows"] = PublishedWindows(live_root)
     _STATE.setdefault("retry_at", 0.0)
     logger.info("[eileen-shadow] 会话服务已启动(08:45 清理 / 09:00 盘前准备自主推进)")
     return svc, _STATE["windows"]
+
+
+def upload_live_windows_oss(engine, bucket=None) -> int:
+    """实盘 V2 窗口 → OSS eileen_min_agg_live/ 持久化(pod 缩容前的跨日存活层)。
+
+    minagg_stream 只发本地窗口(数据盘); pod 每天缩容、节点可能轮换, 窗口
+    不落 OSS 次日就没了 —— 这是 2026-12-25 批缺失导致周一开盘档预热失败的
+    根因(交易员离线批 18:4x 也未落地, 两级同时断供)。本函数把 live_windows
+    下全部 {day}/v2/*.parquet 幂等上传(已存在跳过), 由 minagg_live_upload_am
+    (08:52, 传 T-1, 供 09:15 预热)与 _pm(15:25, 传当天)两个调度调用。
+    返回本次实际上传的文件数; bucket 参数仅供测试注入。"""
+    live_root = Path(_env("EILEEN_LIVE_WINDOWS",
+                          str(_work_dir(engine) / "live_windows")))
+    if bucket is None:
+        import oss2
+
+        endpoint = os.environ.get("OSS_ENDPOINT", "")
+        ak_id = os.environ.get("OSS_ACCESS_KEY_ID", "")
+        ak_secret = os.environ.get("OSS_ACCESS_KEY_SECRET", "")
+        bucket_name = os.environ.get("OSS_RESULT_BUCKET", "stock-mdl-data-result")
+        if not all([endpoint, ak_id, ak_secret]):
+            logger.warning("[minagg-live-upload] OSS 凭据不全, 跳过")
+            return 0
+        bucket = oss2.Bucket(oss2.Auth(ak_id, ak_secret),
+                             endpoint.replace("https://", "").replace("http://", ""),
+                             bucket_name)
+    uploaded = 0
+    if not Path(live_root).is_dir():
+        logger.warning("[minagg-live-upload] 窗口目录不存在: %s", live_root)
+        return 0
+    for day_dir in sorted(Path(live_root).glob("*")):
+        if not (day_dir.name.isdigit() and len(day_dir.name) == 8):
+            continue
+        for f in sorted(day_dir.glob("v2/*.parquet")):
+            day = day_dir.name
+            key = f"eileen_min_agg_live/{day[:4]}/{day[:6]}/{day}/{f.name}"
+            try:
+                if bucket.object_exists(key):
+                    continue
+                bucket.put_object(key, f.read_bytes())
+                uploaded += 1
+                logger.info("[minagg-live-upload] %s (%.1fKB)", key, f.stat().st_size / 1024)
+            except Exception as exc:
+                logger.error("[minagg-live-upload] %s 上传失败: %s", key, exc)
+    logger.info("[minagg-live-upload] 完成: %d 个窗口文件", uploaded)
+    return uploaded
 
 
 def _clock_delay(clock: str) -> float:
