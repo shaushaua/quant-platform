@@ -2346,6 +2346,9 @@ class NativeEngine:
             # 上传 SHM 原始数据到 OSS（float64，不做转换，用于调试重放）
             if self._upload_shm_raw_to_oss():
                 self._shm_uploaded_today = True
+                self._archive_shm_note = "shm=OK"
+            else:
+                self._archive_shm_note = "shm=FAIL"
         return parquet_ok and (self._shm_uploaded_today or not include_shm)
 
     def _upload_raw_day_to_oss(self, kinds: Optional[Tuple[str, ...]] = None) -> bool:
@@ -2410,6 +2413,7 @@ class NativeEngine:
         logger.info("[native-archive] pre-upload memory freed, starting upload")
 
         uploaded_kinds: set[str] = set()
+        notes: list[str] = []          # 各 kind 上传结果(飞书通知明细)
         had_error = False
 
         upload_kinds = kinds or _DEFAULT_ARCHIVE_KINDS
@@ -2425,12 +2429,14 @@ class NativeEngine:
                                     kind, os.environ.get("OSS_DATA_BUCKET", "quant-mdl-data"),
                                     oss_key, meta.content_length)
                         uploaded_kinds.add(kind)
+                        notes.append(f"{kind}=已传{meta.content_length/1e6:.0f}MB")
                         continue
                 except Exception:
                     pass
                 logger.error("[native-archive] requested %s upload but no local chunks found: %s",
                              kind, chunk_dir)
                 had_error = True
+                notes.append(f"{kind}=无chunks")
                 continue
             tmp_file = disk_dir / f"tmp_{kind}.parquet"
             con = None
@@ -2490,6 +2496,7 @@ class NativeEngine:
                 size_mb = tmp_file.stat().st_size / 1024 / 1024
                 logger.info("[native-archive] uploaded %s -> oss://%s/%s (%.1f MB, %d chunks)",
                             kind, os.environ.get("OSS_DATA_BUCKET", "quant-mdl-data"), oss_key, size_mb, len(chunks))
+                notes.append(f"{kind}={size_mb:.0f}MB")
                 uploaded_kinds.add(kind)
                 tmp_file.unlink(missing_ok=True)
                 for chunk in chunks:
@@ -2497,6 +2504,7 @@ class NativeEngine:
             except Exception as exc:
                 had_error = True
                 logger.error("[native-archive] upload %s failed: %s", kind, exc, exc_info=True)
+                notes.append(f"{kind}=FAIL")
                 tmp_file.unlink(missing_ok=True)
             finally:
                 if con is not None:
@@ -2511,6 +2519,8 @@ class NativeEngine:
         if missing:
             logger.error("[native-archive] upload incomplete, missing kinds: %s", ",".join(missing))
             had_error = True
+            notes.append("missing=" + ",".join(missing))
+        self._archive_parquet_note = "; ".join(notes) if notes else "无新上传"
         return not had_error
 
     def _shm_effective_size(self, mmap_path: Path) -> int:
@@ -3048,6 +3058,7 @@ class NativeEngine:
 
     def _archive_loop(self) -> None:
         from datetime import timedelta
+        from ..utils.notify import feishu_alert
         post_close_snapshot_kinds = self._parse_archive_kinds(
             os.environ.get("RAW_ARCHIVE_POST_CLOSE_SNAPSHOT_KINDS"),
             _DEFAULT_POST_CLOSE_ARCHIVE_KINDS,
@@ -3069,6 +3080,8 @@ class NativeEngine:
         archived_lunch = False
         archived_snapshot = False  # 15:35 SHM -> 本地 chunks
         archived_upload = False    # 15:35 snapshot + daily done -> OSS upload
+        lunch_fail_alerted = False
+        snapshot_fail_alerted = False
         while not self._stopped:
             try:
                 today = date.today().isoformat()
@@ -3081,6 +3094,8 @@ class NativeEngine:
                     self._uploaded_today = False
                     self._shm_uploaded_today = False
                     self._post_close_daily_done.clear()
+                    lunch_fail_alerted = False
+                    snapshot_fail_alerted = False
 
                 now = datetime.now()
                 h, m = now.hour, now.minute
@@ -3092,6 +3107,11 @@ class NativeEngine:
                         if self._archive_native_incremental(files_by_code):
                             archived_lunch = True
                             logger.info("[native-archive] lunch break snapshot done")
+                            feishu_alert("[归档] 午间快照完成", f"{today}: kinds 快照落盘 OK")
+                        elif not lunch_fail_alerted:
+                            lunch_fail_alerted = True
+                            logger.error("[native-archive] lunch break snapshot incomplete, will retry")
+                            feishu_alert("[归档] 午间快照失败", f"{today}: 快照不完整, 将循环重试(每日仅告警一次)")
                         else:
                             logger.error("[native-archive] lunch break snapshot incomplete, will retry")
 
@@ -3109,8 +3129,13 @@ class NativeEngine:
                             archived_snapshot = True
                             self._mark_archive_done(post_close_snapshot_marker)
                             logger.info("[native-archive] post-close snapshot done")
+                            feishu_alert("[盘后归档] 15:35 快照完成",
+                                         f"{today}: kinds={','.join(post_close_snapshot_kinds)} 落盘 OK, 等日频完成后上传 OSS")
                         else:
                             logger.error("[native-archive] post-close snapshot incomplete, will retry")
+                            if not snapshot_fail_alerted:
+                                snapshot_fail_alerted = True
+                                feishu_alert("[盘后归档] 15:35 快照失败", f"{today}: 快照不完整, 将循环重试(每日仅告警一次)")
                     else:
                         logger.warning("[native-archive] post-close snapshot pending: no SHM files found")
 
@@ -3154,9 +3179,16 @@ class NativeEngine:
                         except Exception as exc:
                             logger.error("[native-archive] OSS upload attempt %d failed: %s",
                                          attempt, exc, exc_info=True)
+                            feishu_alert("[盘后归档] OSS 上传异常",
+                                         f"{today} 第{attempt}/{max_attempts}次: {exc!s}"[:200])
                         if self._archive_marker_done(post_close_upload_marker):
                             logger.info("[native-archive] post-snapshot OSS upload done (attempt %d)",
                                         attempt)
+                            _pq = getattr(self, "_archive_parquet_note", "未知")
+                            _sm = getattr(self, "_archive_shm_note",
+                                          "shm=跳过" if not post_close_upload_shm else "未知")
+                            feishu_alert("[盘后归档] OSS 上传完成",
+                                         f"{today} 第{attempt}次成功 | parquet: {_pq} | {_sm}")
                             break
                         if attempt < max_attempts:
                             logger.warning("[native-archive] OSS upload attempt %d incomplete "
@@ -3170,6 +3202,9 @@ class NativeEngine:
                         logger.error("[native-archive] OSS upload gave up after %d attempts "
                                      "(parquet=%s, shm=%s)",
                                      max_attempts, self._uploaded_today, self._shm_uploaded_today)
+                        feishu_alert("[盘后归档] OSS 上传放弃",
+                                     f"{today} 重试{max_attempts}次未完成(parquet={self._uploaded_today}, "
+                                     f"shm={self._shm_uploaded_today}), 明日不再自动重试, 需人工介入")
                         # 标记避免明天之前无限重试；日志已 ERROR 告警，人工介入。
                         archived_upload = True
                     else:
