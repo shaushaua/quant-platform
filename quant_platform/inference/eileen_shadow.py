@@ -802,7 +802,9 @@ def upload_live_windows_oss(engine, bucket=None) -> int:
             continue
         for f in sorted(day_dir.glob("v2/*.parquet")):
             day = day_dir.name
-            key = f"eileen_min_agg_live/{day[:4]}/{day[:6]}/{day}/{f.name}"
+            # 文件名带日期前缀 —— 与 _oss_live_v2 的读取契约
+            # (k.startswith(prefix+day+"_")) 严格对齐, 两端命名必须统一。
+            key = f"eileen_min_agg_live/{day[:4]}/{day[:6]}/{day}/{day}_{f.name}"
             try:
                 if bucket.object_exists(key):
                     continue

@@ -1,0 +1,68 @@
+# v27.2 测试节点验证载体: 新镜像, 零调度, 只读数据/推理, 不推单
+apiVersion: v1
+kind: Pod
+metadata:
+  name: eileen-v272-test
+  namespace: quant
+  labels:
+    app: eileen-v272-test
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    quant.lianghua.io/dev: "true"
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: dev
+      effect: NoSchedule
+  containers:
+    - name: runner
+      image: 172.24.99.176:5000/quant-platform/combined-engine:latest
+      imagePullPolicy: Always
+      workingDir: /app
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          sleep 7200
+      resources:
+        limits:
+          cpu: "16"
+          memory: 32Gi
+        requests:
+          cpu: "2"
+          memory: 8Gi
+      env:
+        - name: TZ
+          value: Asia/Shanghai
+        - name: COMPUTE_SCHEDULES
+          value: ""
+        - name: EILEEN_LIVE_PUSH
+          value: "0"
+        - name: EILEEN_SHADOW_DRY_RUN
+          value: "1"
+        - name: EILEEN_SHADOW_REAL_HOLDINGS
+          value: "1"
+        - name: EILEEN_SHADOW_WORK_DIR
+          value: /tmp/v272-test
+        - name: CSI2000_ACCOUNT_ID
+          value: "201500101750"
+        - name: OSS_ENDPOINT
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_ENDPOINT}}
+        - name: OSS_ACCESS_KEY_ID
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_ACCESS_KEY_ID}}
+        - name: OSS_ACCESS_KEY_SECRET
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_ACCESS_KEY_SECRET}}
+        - name: OSS_DATA_BUCKET
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: OSS_DATA_BUCKET}}
+        - name: MYSQL_HOST
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_HOST}}
+        - name: MYSQL_PORT
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_PORT}}
+        - name: MYSQL_USER
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_USER}}
+        - name: MYSQL_PASSWORD
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_PASSWORD}}
+        - name: MYSQL_DATABASE
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: MYSQL_DATABASE}}
+        - name: ORDER_GATEWAY_TOKEN
+          valueFrom: {secretKeyRef: {name: quant-secrets, key: ORDER_GATEWAY_TOKEN}}

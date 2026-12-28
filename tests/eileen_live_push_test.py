@@ -407,8 +407,11 @@ def test_upload_live_windows_idempotent(tmp_path, monkeypatch):
     n1 = es.upload_live_windows_oss(eng, bucket=fb)
     n2 = es.upload_live_windows_oss(eng, bucket=fb)      # 第二遍幂等
     assert n1 == 1 and n2 == 0
-    key = f"eileen_min_agg_live/{day[:4]}/{day[:6]}/{day}/093000_100000.parquet"
+    key = f"eileen_min_agg_live/{day[:4]}/{day[:6]}/{day}/{day}_093000_100000.parquet"
     assert fb.put == [key]
+    # 上传的 key 必须能被读取方 _oss_live_v2 的过滤契约命中(文件名带日期前缀)
+    prefix = f"eileen_min_agg_live/{day[:4]}/{day[:6]}/{day}/"
+    assert key.startswith(prefix + day + "_") and key.endswith(".parquet")
 
 
 def test_upload_live_windows_without_oss_creds(tmp_path, monkeypatch):
