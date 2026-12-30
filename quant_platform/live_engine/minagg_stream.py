@@ -63,6 +63,9 @@ TZ = None
 # 缺这一站则当天 V2 永远不含 15:00 收盘行, 三级源②级验收(非空+15:00行)必挂
 # (2026-12-28 实锤, 当晚手动补片; LABELS 尾部本就到 150100, 生产循环覆盖)。
 SNAP_STOPS = ("094500", "103000", "113000", "133000", "145000", "150100")
+# 收盘站 150100 仅发布 v2: v1 快照源(分钟因子 CSV)只产到 15:00,
+# 15:01 的 v1 文件不存在, 发了必报 V1_SOURCE_NOT_READY(2026-12-30 实锤)。
+V1_STOPS = SNAP_STOPS[:-1]
 BUNDLE_DEFAULT = "/app/strategy/minagg_stream"
 
 
@@ -747,7 +750,8 @@ def _main_session() -> int:
             for snap in SNAP_STOPS:
                 if snap in history and snap not in pending and store.file(snap).is_file():
                     v2.submit(publish, "v2", snap)
-                    v1.submit(publish, "v1", snap)
+                    if snap in V1_STOPS:
+                        v1.submit(publish, "v1", snap)
             while True:
                 kind, value = events.get()
                 if kind == "end":
@@ -761,7 +765,8 @@ def _main_session() -> int:
                     _alert("[minagg-stream] 冻结失败，保留缺口", f"{day} {label}: {reason}"[:256])
                     # V2 uses [start,stop). A missing stop itself is outside this window.
                     if label in SNAP_STOPS:
-                        v1.submit(publish, "v1", label)
+                        if label in V1_STOPS:
+                            v1.submit(publish, "v1", label)
                         v2.submit(publish, "v2", label)
                     continue
                 label = value
@@ -776,7 +781,7 @@ def _main_session() -> int:
                     producer.close()
                     producer = None
                     children = ()
-                if label in SNAP_STOPS:
+                if label in V1_STOPS:
                     v1.submit(publish, "v1", label)
                 if producer is None:
                     producer = Producer(store, workers=workers)
